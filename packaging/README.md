@@ -21,7 +21,9 @@ The build creates four standalone archives, two Debian packages, one npm/Bun arc
 
 ## Windows
 
-The Windows jobs build and test a native executable on each architecture using stable MSVC Rust. Run `python packaging/windows.py` after the native release build to validate the PE header, verify the version and create the ZIP. Use the Windows ZIPs from the same commit as the Unix builds. Include the ZIPs, source archive and Cargo package when computing the final release checksums.
+The Windows jobs build and test a native executable on each architecture using stable MSVC Rust. Build from a directory outside your user profile and set `CARGO_HOME` to a separate build directory outside that profile. Native dependencies may embed their source paths in diagnostics. The workflow uses the runner's temporary directory.
+
+Run `python packaging/windows.py` after the native release build. It checks for user profile paths, validates the PE header, verifies the version and creates the ZIP. Use the Windows ZIPs from the same commit as the Unix builds. Include the ZIPs, source archive and Cargo package when computing the final release checksums.
 
 ## Release checklist
 

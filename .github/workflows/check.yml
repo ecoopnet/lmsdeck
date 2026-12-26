@@ -53,15 +53,17 @@ jobs:
           rustup toolchain install stable-${{ matrix.target }} --profile minimal --no-self-update
           rustup override set stable-${{ matrix.target }}
           rustc -vV
+          # C dependencies can embed __FILE__ before rustc remaps paths.
+          "CARGO_HOME=$env:RUNNER_TEMP\cargo" >> $env:GITHUB_ENV
       - run: cargo test --locked
       - name: Build the standalone executable
         run: |
-          $env:RUSTFLAGS = "-Ctarget-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$env:GITHUB_WORKSPACE=/src"
+          $env:RUSTFLAGS = "-Ctarget-feature=+crt-static --remap-path-prefix=$env:USERPROFILE=/build --remap-path-prefix=$env:GITHUB_WORKSPACE=/src --remap-path-prefix=$env:CARGO_HOME=/cargo"
           cargo build --locked --release
       - run: python api_smoke.py
       - name: Check local command discovery and disk access
         run: |
-          $env:LMSDECK_LMS = Join-Path $env:RUNNER_TEMP 'mock lms.exe'
+          $env:LMSDECK_LMS = Join-Path $env:RUNNER_TEMP 'mock 例 lms.exe'
           rustc packaging/windows_smoke.rs -o $env:LMSDECK_LMS
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $exe = '.\target\release\lmsdeck.exe'

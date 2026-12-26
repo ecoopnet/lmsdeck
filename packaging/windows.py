@@ -11,6 +11,10 @@ root = Path(__file__).resolve().parent.parent
 version = re.search(r'^version = "([^"]+)"', (root / "Cargo.toml").read_text(), re.M)[1]
 exe = root / "target/release/lmsdeck.exe"
 data = exe.read_bytes()
+folded = data.lower()
+for home in (b":\\users\\", b":/users/"):
+    if home in folded or home.decode("ascii").encode("utf-16-le") in folded:
+        raise ValueError("Build contains a user profile path. Build with CARGO_HOME outside your profile.")
 offset = struct.unpack_from("<I", data, 60)[0]
 if data[:2] != b"MZ" or data[offset:offset + 4] != b"PE\0\0":
     raise ValueError("Expected a Windows executable")

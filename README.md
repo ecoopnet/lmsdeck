@@ -38,6 +38,25 @@ sudo apt install "./lmsdeck_0.2.0-1_$(dpkg --print-architecture).deb"
 cargo install --locked --path .
 ```
 
+## Check your setup
+
+Run `lmsdeck --doctor` in the same terminal you plan to use. It reports the operating system, CPU, connection type and model count without loading a model. A count of zero is valid on an empty server. Look for **Live** for local commands or **API v1** for native API management. A cached list does not confirm a live connection.
+
+| What you see | What to check |
+|---|---|
+| Cannot find `lms` | Run `lms --version` on the model host, set `LMSDECK_LMS` to the full executable path, or specify the API URL. |
+| Cannot reach the server | Start the LM Studio server and check its host, port and TLS certificate. On another machine, loopback refers to that machine. Use a reachable URL or the SSH tunnel below. |
+| Access denied | Check the token and the server permissions. Listing models may be permitted even when loading is disabled. |
+| Unknown status or fewer shortcuts | Check the reported protocol. Use the native server URL for management, or run the CLI on the model host. |
+
+For an API-only Windows client, extract the ZIP, open a terminal in that folder and replace the example URL with your own.
+
+```powershell
+$env:LMSDECK_API = 'https://studio.example.org'
+.\lmsdeck.exe --doctor
+.\lmsdeck.exe
+```
+
 ## Choose a connection
 
 | Feature | Local CLI or SSH | Native REST v1 | REST v0 | OpenAI-compatible |
