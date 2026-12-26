@@ -11,9 +11,17 @@ targets={
 }
 version=re.search(r'^version = "([0-9]+\.[0-9]+\.[0-9]+)"',(root/'Cargo.toml').read_text(),re.M)[1]
 
-def archive(files):
+debian_version = version + "-1"
+
+def archive(files, directories=()):
     buf=io.BytesIO()
     with tarfile.open(fileobj=buf,mode='w:gz',format=tarfile.GNU_FORMAT) as tar:
+        # dpkg needs directory entries before installing files into a new path.
+        for directory in directories:
+            entry = tarfile.TarInfo(directory)
+            entry.type = tarfile.DIRTYPE
+            entry.mode = 0o755
+            tar.addfile(entry)
         for name,(data,mode) in files.items():
             entry=tarfile.TarInfo(name)
             entry.mode=mode
@@ -23,18 +31,21 @@ def archive(files):
 
 def deb(binary,arch,owner):
     control=f"""Package: lmsdeck
-Version: {version}
+Version: {debian_version}
 Architecture: {arch}
 Section: utils
 Priority: optional
 Maintainer: {owner} <{owner}@users.noreply.github.com>
-Depends: coreutils, curl, openssl, ca-certificates
-Recommends: libglib2.0-bin, lsof, openssh-client
+Depends: coreutils
+Recommends: curl, openssl, ca-certificates, libglib2.0-bin, lsof, openssh-client
 Description: Interactive LM Studio model manager
  Install LM Studio or llmster separately on the host managing the models.
 """
-    data=archive({'./usr/bin/lmsdeck':(binary,0o755),
-                  './usr/share/doc/lmsdeck/copyright':((root/'LICENSE').read_bytes(),0o644)})
+    data = archive({
+        './usr/bin/lmsdeck': (binary, 0o755),
+        './usr/share/doc/lmsdeck/copyright': ((root/'LICENSE').read_bytes(), 0o644),
+    }, directories=('./', './usr/', './usr/bin/', './usr/share/',
+                    './usr/share/doc/', './usr/share/doc/lmsdeck/'))
     out=bytearray(b'!<arch>\n')
     for name,body in [('debian-binary',b'2.0\n'),('control.tar.gz',archive({'./control':(control.encode(),0o644)})),('data.tar.gz',data)]:
         out.extend(f'{name:<16}{0:<12}{0:<6}{0:<6}{"100644":<8}{len(body):<10}`\n'.encode())
@@ -48,7 +59,7 @@ def check(platform,blob):
         ok=blob[:4]==b'\xcf\xfa\xed\xfe' and struct.unpack_from('<I',blob,4)[0]==(0x100000c if arm else 0x1000007)
     else:
         ok=blob[:6]==b'\x7fELF\x02\x01' and struct.unpack_from('<H',blob,18)[0]==(183 if arm else 62)
-    if not ok or b'/Users/' in blob or b'/home/runner/' in blob:
+    if not ok or b'/Users/' in blob or b'/home/runner/' in blob or b'/build/Documents/' in blob:
         raise ValueError(f'{platform}: unexpected target or embedded local build path')
 
 def assemble(owner):
@@ -73,11 +84,11 @@ def assemble(owner):
         files[-1].write_bytes(archive({**docs,'lmsdeck':(binary,0o755)}))
         if platform.startswith('linux'):
             arch='arm64' if platform.endswith('arm64') else 'amd64'
-            files.append(out/f'lmsdeck_{version}_{arch}.deb')
+            files.append(out/f'lmsdeck_{debian_version}_{arch}.deb')
             files[-1].write_bytes(deb(binary,arch,owner))
     shutil.copyfile(root/'packaging/launcher',package/'lmsdeck')
     (package/'lmsdeck').chmod(0o755)
-    manifest=dict(name='lmsdeck',version=version,description='Terminal model manager for LM Studio over SSH',license='MIT',repository='github:'+owner+'/lmsdeck',os=['darwin','linux'],cpu=['arm64','x64'],bin={'lmsdeck':'lmsdeck'},files=['bin','lmsdeck','README.ja.md'])
+    manifest=dict(name='lmsdeck',version=version,description='Terminal model manager for LM Studio, locally or over SSH and HTTP',license='MIT',repository='github:'+owner+'/lmsdeck',os=['darwin','linux'],cpu=['arm64','x64'],bin={'lmsdeck':'lmsdeck'},files=['bin','lmsdeck','README.ja.md'])
     (package/'package.json').write_text(json.dumps(manifest,indent=2)+'\n')
     subprocess.run(['npm','pack','--silent','--ignore-scripts','--pack-destination',str(out)],cwd=package,check=True)
     files.append(out/f'lmsdeck-{version}.tgz')

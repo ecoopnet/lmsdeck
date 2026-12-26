@@ -4,8 +4,9 @@ from pathlib import Path
 
 with tempfile.TemporaryDirectory() as tmp:
     test=Path(tmp).resolve()
-    for name in ['Cargo.toml','Cargo.lock']:
+    for name in ['Cargo.toml','Cargo.lock','build.rs']:
         shutil.copy(name,test)
+    shutil.copytree('locales',test/'locales')
     shutil.copytree('src',test/'src')
     mock=test/'curl'
     mock.write_text("""#!/usr/bin/env python3

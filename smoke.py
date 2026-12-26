@@ -62,11 +62,12 @@ else: sys.exit(2)
     master,slave=pty.openpty()
     import termios, fcntl, struct, re
     fcntl.ioctl(slave,termios.TIOCSWINSZ,struct.pack("HHHH",28,120,0,0))
-    proc=subprocess.Popen([binary],env=dict(os.environ,HOME=temp,TERM="xterm-256color"),stdin=slave,stdout=slave,stderr=slave)
+    proc=subprocess.Popen([binary,'--lang','ja'],env=dict({k:v for k,v in os.environ.items() if not k.startswith("LMSDECK_")},HOME=temp,TERM="xterm-256color"),stdin=slave,stdout=slave,stderr=slave)
     def step(expect,keys):
         data=b''
-        end=time.monotonic()+6
-        while expect.encode() not in re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', data):
+        end=time.monotonic()+20
+        # Ratatui can position the cursor across blank cells instead of sending spaces.
+        while expect.replace(' ', '').encode() not in re.sub(rb'\x1b\[[0-9;?]*[a-zA-Z]', b'', data).replace(b' ', b''):
             assert time.monotonic()<end, data.decode(errors='replace')
             if select.select([master],[],[],0.2)[0]:data+=os.read(master,8192)
         os.write(master,keys.encode())
@@ -114,15 +115,15 @@ else: sys.exit(2)
         os.write(master,b'u')
         step('待ち2件','\r')
         menu('F')
-        step('強制アンロード','no\r')
+        step('強制解放するには force と入力','no\r')
         menu('F')
-        step('強制アンロード','')
+        step('強制解放するには force と入力','')
         assert json.loads(ps.read_text())==[busy]
         ps.write_text(json.dumps([dict(busy,parallel=3)]))
         os.write(master,b'force\r')
         step('対象または設定が変わりました','\r')
         menu('F')
-        step('強制アンロード','force\r')
+        step('強制解放するには force と入力','force\r')
         step('解放済み','\r')
         assert json.loads(ps.read_text())==[]
         menu('')

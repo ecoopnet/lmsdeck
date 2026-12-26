@@ -1,0 +1,18 @@
+#!/bin/sh
+# Use Zig's bundled Linux headers when cross-compiling the TLS dependency.
+set -eu
+case "$(basename "$0")" in
+  x86_64-linux-musl-cc) platform=x86_64-linux-musl ;;
+  aarch64-linux-musl-cc) platform=aarch64-linux-musl ;;
+  zig-ar) exec zig ar "$@" ;;
+  *) exit 64 ;;
+esac
+# cc-rs emits Rust triples with an extra vendor field. Keep one Zig target.
+for arg do
+  shift
+  case "$arg" in
+    --target=*) ;;
+    *) set -- "$@" "$arg" ;;
+  esac
+done
+exec zig cc -target "$platform" "$@"

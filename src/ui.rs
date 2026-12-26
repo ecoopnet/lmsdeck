@@ -6,7 +6,7 @@ use crossterm::{
 };
 use ratatui::{
     prelude::*,
-    widgets::{Block, BorderType, Clear, LineGauge, Paragraph, Wrap},
+    widgets::{Block, BorderType, LineGauge, Paragraph, Wrap},
 };
 use std::time::{Duration, Instant};
 
@@ -45,6 +45,7 @@ pub fn with_shell<T>(t: &mut Screen, action: impl FnOnce() -> io::Result<T>) -> 
     Ok(result?)
 }
 
+#[cfg(unix)]
 fn suspend() -> io::Result<()> {
     // Only signal this process. A background resume must not reclaim the terminal.
     // SAFETY: these POSIX calls take only integer signal numbers and file descriptors.
@@ -67,14 +68,15 @@ fn suspend() -> io::Result<()> {
     }
 }
 
-fn event_key(t: &mut Screen) -> Result<K> {
+fn event_key(_t: &mut Screen) -> Result<K> {
     match event::read()? {
         Event::Key(k) if k.kind != KeyEventKind::Release => {
             if k.modifiers.contains(KeyModifiers::CONTROL) {
                 return Ok(match k.code {
                     K::Char('c' | 'd') => K::Char('\x03'),
+                    #[cfg(unix)]
                     K::Char('z') => {
-                        with_shell(t, suspend)?;
+                        with_shell(_t, suspend)?;
                         K::Null
                     }
                     _ => K::Null,
@@ -96,12 +98,82 @@ fn center(a: Rect, w: u16, h: u16) -> Rect {
     let (w, h) = (w.min(a.width), h.min(a.height));
     Rect::new(a.x + (a.width - w) / 2, a.y + (a.height - h) / 2, w, h)
 }
+pub(crate) fn cells(s: &str) -> usize {
+    Line::from(s).width()
+}
+
+pub(crate) fn fit(s: &str, w: usize) -> String {
+    if cells(s) <= w {
+        return s.into();
+    }
+    if w == 0 {
+        return String::new();
+    }
+    let mut out = String::new();
+    for ch in s.chars() {
+        if cells(&out) + cells(&ch.to_string()) >= w {
+            break;
+        }
+        out.push(ch)
+    }
+    out.push('…');
+    out
+}
+
+fn pack(parts: &[String], width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for part in parts {
+        let last = lines.last_mut().unwrap();
+        if !last.is_empty() && cells(last) + cells(part) + 2 > width {
+            lines.push(part.clone())
+        } else {
+            if !last.is_empty() {
+                last.push_str("  ")
+            }
+            last.push_str(part)
+        }
+    }
+    lines
+}
+
+fn shortcuts(w: usize, h: usize, source: &Source) -> Vec<String> {
+    let mut parts = vec![
+        format!("? {}", tr!(help_short)),
+        format!("L {}", tr!(language)),
+        format!("q {}", tr!(quit)),
+    ];
+    for (key, label) in i18n::bindings(source) {
+        if matches!(key, "?" | "L" | "q" | "Ctrl+Z") {
+            continue;
+        }
+        parts.push(format!("{key} {label}"));
+        if parts.last().is_some_and(|s| cells(s) > w) || pack(&parts, w).len() > h {
+            parts.pop();
+        }
+    }
+    pack(&parts, w)
+}
+
 fn line(f: &mut Frame, r: Rect, i: u16, t: impl Into<Line<'static>>) {
+    #[cfg(test)]
+    assert!(i < r.height, "{}: row {i} beyond {:?}", i18n::code(), r);
     if i < r.height {
-        f.render_widget(t.into(), Rect::new(r.x, r.y + i, r.width, 1))
+        let line = t.into();
+        #[cfg(test)]
+        assert!(
+            line.width() <= r.width as usize,
+            "{}: line wider than {} cells: {:?}",
+            i18n::code(),
+            r.width,
+            line
+        );
+        f.render_widget(line, Rect::new(r.x, r.y + i, r.width, 1))
     }
 }
 fn text(v: &Value, k: &str) -> String {
+    if k == "status" {
+        return i18n::status(v);
+    }
     let s = clean(field(v, k));
     if s.is_empty() {
         "—".into()
@@ -110,10 +182,7 @@ fn text(v: &Value, k: &str) -> String {
     }
 }
 fn disk(v: &Value) -> String {
-    format!(
-        "{:.1} GB",
-        v["sizeBytes"].as_f64().unwrap_or_default() / 1e9
-    )
+    size(&v["sizeBytes"])
 }
 pub fn read(cmd: &str, args: &[&str]) -> String {
     Command::new(cmd)
@@ -131,12 +200,21 @@ struct Stats {
     storage: Option<storage::Disk>,
 }
 impl Stats {
-    fn get() -> Self {
-        if let Some((total, available)) = estimate::linux_ram() {
+    fn get(source: &Source) -> Self {
+        if source.api() {
+            return Self::default();
+        }
+        if let Some((total, available)) = estimate::system_ram() {
             return Self {
                 ram: Some(total / 1e9),
                 wired: Some((total - available) / 1e9),
                 storage: storage::disk(&storage::root(None)),
+            };
+        }
+        if !cfg!(target_os = "macos") {
+            return Self {
+                storage: storage::disk(&storage::root(None)),
+                ..Self::default()
             };
         }
         let vm = read("/usr/bin/vm_stat", &[]);
@@ -168,7 +246,7 @@ impl Stats {
         let gauge = |f: &mut Frame, a: Rect, name: String, ratio: f64, color: Color| {
             f.render_widget(
                 LineGauge::default()
-                    .label(name.fg(TEXT))
+                    .label(fit(&name, a.width.saturating_sub(1) as usize).fg(TEXT))
                     .filled_style(color)
                     .unfilled_style(EDGE)
                     .ratio(ratio.clamp(0., 1.)),
@@ -182,20 +260,20 @@ impl Stats {
                     left,
                     format!(
                         " {} {n:.0}/{total:.0}G",
-                        if cfg!(target_os = "linux") {
+                        if !cfg!(target_os = "macos") {
                             "RAM"
                         } else {
-                            "Wired"
+                            tr!(wired)
                         }
                     ),
                     n / total,
                     MINT,
                 )
             } else {
-                line(f, left, 0, format!(" Wired  {n:.1} GB").fg(MINT))
+                line(f, left, 0, format!(" {}  {n:.1} GB", tr!(wired)).fg(MINT))
             }
         } else {
-            line(f, left, 0, " Wired  —".fg(DIM))
+            line(f, left, 0, " RAM —".fg(DIM))
         }
         if let Some(d) = self.storage {
             let (used, total, free) = (
@@ -203,8 +281,9 @@ impl Stats {
                 d.total as f64 / 1e9,
                 d.free as f64 / 1e9,
             );
-            let label = if right.width >= 38 {
-                format!(" Disk {used:.0}/{total:.0} GB  空き {free:.0} GB")
+            let full = tr!(gauge, used = used, total = total, free = free);
+            let label = if cells(&full) < right.width as usize {
+                full
             } else {
                 format!(" D {used:.0}/{total:.0}G")
             };
@@ -216,7 +295,7 @@ impl Stats {
                 if free / total < 0.1 { GOLD } else { BLUE },
             )
         } else {
-            line(f, right, 0, " Disk —".fg(DIM))
+            line(f, right, 0, format!(" {} —", tr!(disk)).fg(DIM))
         }
     }
 }
@@ -225,7 +304,6 @@ struct View {
     pos: usize,
     query: String,
     search: bool,
-    help: bool,
     stats: Stats,
 }
 impl View {
@@ -243,11 +321,7 @@ impl View {
     fn draw(&self, f: &mut Frame, c: &Catalog, items: &[&Value]) {
         let a = f.area();
         f.render_widget(Block::new().bg(BG).fg(TEXT), a);
-        if a.width < 32 || a.height < 10 {
-            f.render_widget(
-                Paragraph::new("lmsdeck   32×10 以上に拡大\nq 終了").fg(GOLD),
-                a,
-            );
+        if too_small(f) {
             return;
         }
         let wide = a.width >= 102;
@@ -259,38 +333,66 @@ impl View {
             Constraint::Length(if a.height >= 15 { 3 } else { 2 }),
         ])
         .areas(a);
-        let status = if c.offline {
-            " CACHE ".bg(GOLD).fg(BG)
-        } else {
-            format!(" LIVE · {} loaded ", c.active.len())
-                .bg(MINT)
-                .fg(BG)
-        };
-        let mut h = vec![
-            " lmsdeck ".bg(BLUE).fg(BG).bold(),
-            "  ".into(),
-            status.bold(),
-            format!("  {} models", c.models.len()).fg(TEXT),
-        ];
-        if let Ok(host) = env::var("LMSDECK_REMOTE") {
-            h.insert(
-                1,
-                format!(
-                    " SSH {} ",
-                    clean(&host).chars().take(30).collect::<String>()
+        let mut h = vec![" lmsdeck ".bg(BLUE).fg(BG).bold()];
+        if let Source::Api(kind, address) = &c.source {
+            let hint = format!(
+                " {} {} ",
+                kind.label(),
+                address
+                    .split_once("://")
+                    .map_or(address.as_str(), |(_, v)| v)
+            );
+            h.push(fit(&hint, a.width as usize - 9).fg(GOLD).bold());
+        } else if let Ok(host) = env::var("LMSDECK_REMOTE") {
+            h.push(
+                fit(
+                    &format!(" SSH {} ", clean(&host)),
+                    (a.width as usize / 3).max(11),
                 )
                 .fg(GOLD)
                 .bold(),
             );
-        } else if a.width >= 58 {
-            h.push(if c.offline {
-                "   読取専用 · r で再接続".fg(GOLD)
-            } else {
-                "   LM Studio  /  Local".fg(DIM)
-            })
+        }
+        let status = if c.source.unknown() || c.models.iter().any(|m| c.unknown(m)) {
+            format!(
+                " {} ",
+                if c.source == Source::Cache {
+                    tr!(cache)
+                } else {
+                    tr!(unknown_state)
+                }
+            )
+            .bg(GOLD)
+        } else {
+            format!(" {} · {} ", tr!(live), c.active.len()).bg(MINT)
+        };
+        let tag = if c.source.api() {
+            String::new()
+        } else if c.source.unknown() {
+            tr!(reconnect).into()
+        } else if env::var_os("LMSDECK_REMOTE").is_some() {
+            String::new()
+        } else {
+            format!("LM Studio / {}", tr!(local))
+        };
+        for span in [
+            status.fg(BG).bold(),
+            format!("  {}: {}", tr!(model_count), c.models.len()).fg(TEXT),
+            format!("  {tag}").fg(DIM),
+        ] {
+            if h.iter().map(Span::width).sum::<usize>() + span.width() <= a.width as usize {
+                h.push(span)
+            }
         }
         line(f, head, 0, Line::from(h));
-        if tall {
+        if tall && c.source.api() {
+            line(
+                f,
+                meter,
+                1,
+                fit(c.source.note(), meter.width as usize).fg(DIM),
+            )
+        } else if tall {
             self.stats
                 .render(f, Rect::new(meter.x, meter.y + 1, meter.width - 1, 1))
         }
@@ -306,7 +408,7 @@ impl View {
                 Constraint::Length(if tall {
                     6
                 } else if a.height >= 15 {
-                    4
+                    5
                 } else {
                     0
                 }),
@@ -314,18 +416,15 @@ impl View {
             .areas(body)
         };
         let title = if self.search || !self.query.is_empty() {
-            format!(
-                "検索 / {}{}",
-                self.query,
-                if self.search { "▏" } else { "" }
-            )
+            tr!(filter, self.query, if self.search { "▏" } else { "" })
         } else {
-            format!(
-                "モデル  {}/{}",
+            tr!(
+                models,
                 if items.is_empty() { 0 } else { self.pos + 1 },
                 items.len()
             )
         };
+        let title = fit(&title, list.width.saturating_sub(4) as usize);
         let b = panel(&title, MINT);
         let r = b.inner(list);
         f.render_widget(b, list);
@@ -334,25 +433,33 @@ impl View {
             .pos
             .saturating_sub(n / 2)
             .min(items.len().saturating_sub(n));
-        let quant = r.width >= 57;
+        let quant_width = (cells(tr!(quant)) as u16 + 1).max(11);
+        let quant = r.width >= 47 + quant_width;
         let storage = r.width >= 44;
-        let state = r.width >= 69;
+        let state = r.width >= 57 + quant_width;
         let cols = Layout::horizontal([
             Constraint::Length(4),
             Constraint::Fill(1),
-            Constraint::Length(if quant { 10 } else { 0 }),
+            Constraint::Length(if quant { quant_width } else { 0 }),
             Constraint::Length(if storage { 10 } else { 0 }),
-            Constraint::Length(if state { 12 } else { 0 }),
+            Constraint::Length(if state { 15 } else { 0 }),
         ])
         .split(r);
-        for (j, s) in ["", "MODEL", "QUANT", "DISK", "PARALLEL"]
+        for (j, s) in ["", tr!(model), tr!(quant), tr!(disk), tr!(parallel_short)]
             .iter()
             .enumerate()
         {
-            line(f, cols[j], 0, (*s).fg(DIM))
+            if cols[j].width != 0 {
+                line(
+                    f,
+                    cols[j],
+                    0,
+                    fit(s, cols[j].width.saturating_sub(1) as usize).fg(DIM),
+                )
+            }
         }
         if items.is_empty() {
-            line(f, r, 1, "  該当なし  /  Esc で解除".fg(GOLD))
+            line(f, r, 1, fit(tr!(empty_filter), r.width as usize).fg(GOLD))
         }
         for (i, m) in items.iter().enumerate().skip(start).take(n) {
             let y = (1 + i - start) as u16;
@@ -364,7 +471,7 @@ impl View {
             }
             let mark = if on {
                 "●"
-            } else if c.offline {
+            } else if c.unknown(m) {
                 "?"
             } else {
                 "○"
@@ -384,7 +491,7 @@ impl View {
             let name = if key.is_ascii() && key.len() > w && w > 10 {
                 format!("{}…{}", &key[..w - 8], &key[key.len() - 7..])
             } else {
-                key
+                fit(&key, w)
             };
             line(
                 f,
@@ -392,46 +499,52 @@ impl View {
                 y,
                 name.fg(if selected { MINT } else { TEXT }).bold(),
             );
-            line(f, cols[2], y, text(&m["quantization"], "name").fg(BLUE));
-            line(f, cols[3], y, disk(m).fg(DIM));
-            if let Some(x) = active.first() {
+            if quant {
+                line(
+                    f,
+                    cols[2],
+                    y,
+                    fit(
+                        &text(&m["quantization"], "name"),
+                        cols[2].width as usize - 1,
+                    )
+                    .fg(BLUE),
+                )
+            }
+            if storage {
+                line(f, cols[3], y, fit(&disk(m), 9).fg(DIM))
+            }
+            if let Some(x) = active.first().filter(|_| state) {
                 line(
                     f,
                     cols[4],
                     y,
-                    format!("×{} {}", x["parallel"], text(x, "status")).fg(MINT),
+                    fit(
+                        &format!(
+                            "×{} {}",
+                            number(&x["parallel"]),
+                            if c.source.api() {
+                                tr!(loaded, active.len())
+                            } else {
+                                i18n::status(x)
+                            }
+                        ),
+                        cols[4].width as usize,
+                    )
+                    .fg(MINT),
                 )
             }
         }
         if let Some(m) = items.get(self.pos) {
             details(f, detail, c, m, wide)
         }
-        let tips = if a.width >= 62 {
-            vec![
-                " ↑↓ 選択   / 検索   Enter 追加・設定   s 切替   p 並列",
-                " e 見積   u 解放   i 追加   n 新着   U 更新確認   d ゴミ箱",
-                " D ディスク   r 再読込  w 接続元  F 強制解放  ? ヘルプ   q 終了",
-            ]
+        let tips = if self.search {
+            wrap_cells(tr!(filter_keys), foot.width as usize)
         } else {
-            vec![
-                " ↑↓ 選択  / 検索  s 切替",
-                " Enter 設定  ? 操作  q 終了",
-                " n 新着  U 更新  D 容量",
-            ]
+            shortcuts(foot.width as usize, foot.height as usize, &c.source)
         };
-        for (i, t) in tips.into_iter().enumerate() {
-            line(f, foot, i as u16, t.fg(if i == 0 { MINT } else { DIM }))
-        }
-        if self.search {
-            f.render_widget(
-                Paragraph::new(" Enter 確定   Esc 解除").fg(MINT).bg(BG),
-                foot,
-            )
-        }
-        if self.help {
-            let area = center(a, 70, 18);
-            f.render_widget(Clear, area);
-            f.render_widget(Paragraph::new(format!("\n{HELP}\n\n● ロード中   ○ 未ロード   ? 状態不明\nWired は Mac 全体の固定メモリ。DISK はモデル容量。D で全体容量。\nEsc で戻る")).wrap(Wrap{trim:false}).block(panel("操作ガイド",MINT)),area)
+        for (i, s) in tips.into_iter().enumerate() {
+            line(f, foot, i as u16, s.fg(if i == 0 { MINT } else { DIM }))
         }
     }
 }
@@ -440,15 +553,21 @@ fn details(f: &mut Frame, a: Rect, c: &Catalog, m: &Value, wide: bool) {
         return;
     }
     let xs = c.instances(m);
-    let state = if c.offline {
-        "状態不明".into()
+    let state = if c.unknown(m) {
+        tr!(unknown_state).into()
     } else if xs.is_empty() {
-        "未ロード".into()
+        tr!(not_loaded).into()
     } else {
-        format!("ロード中 ×{}", xs.len())
+        tr!(loaded, xs.len())
     };
-    let title = format!("詳細  ·  {state}");
+    let title = fit(
+        &tr!(details, state = state),
+        a.width.saturating_sub(4) as usize,
+    );
     let mut lines = vec![Line::from(text(m, "modelKey").bold().fg(MINT))];
+    if c.source.api() && wide && !field(m, "type").is_empty() {
+        lines.push(Line::from(text(m, "type").fg(BLUE)))
+    }
     let max = m["maxContextLength"]
         .as_u64()
         .map(|v| v.to_string())
@@ -459,24 +578,30 @@ fn details(f: &mut Frame, a: Rect, c: &Catalog, m: &Value, wide: bool) {
         lines.push(Line::from(text(m, "displayName").fg(DIM)));
         lines.push(Line::default());
         for (k, v) in [
-            ("形式", format),
-            ("量子化", q),
-            ("ディスク", disk(m)),
-            ("最大長", max),
+            (tr!(format), format),
+            (tr!(quant), q),
+            (tr!(disk), disk(m)),
+            (tr!(max_ctx), max),
         ] {
             lines.push(Line::from(vec![format!("{k}  ").fg(DIM), v.fg(BLUE)]))
         }
         lines.push(Line::default());
     } else {
-        lines.push(Line::from(format!("{q}  {}  max {max}", disk(m)).fg(BLUE)))
+        lines.push(Line::from(
+            format!("{q}  {}  {} {max}", disk(m), tr!(max_ctx)).fg(BLUE),
+        ))
     }
     for x in xs {
         lines.push(Line::from(
             format!(
                 "×{}  {} ctx  {}",
-                x["parallel"],
-                x["contextLength"],
-                activity::state(&x)
+                number(&x["parallel"]),
+                number(&x["contextLength"]),
+                if c.source.api() {
+                    String::new()
+                } else {
+                    activity::state(&x)
+                }
             )
             .fg(MINT),
         ));
@@ -484,7 +609,7 @@ fn details(f: &mut Frame, a: Rect, c: &Catalog, m: &Value, wide: bool) {
             format!("ID  {}", text(&x, "identifier")).fg(DIM),
         ));
     }
-    if wide {
+    if wide && !c.source.api() {
         lines.push(Line::default());
         lines.push(Line::from(text(m, "path").fg(DIM)))
     }
@@ -496,32 +621,33 @@ fn details(f: &mut Frame, a: Rect, c: &Catalog, m: &Value, wide: bool) {
     )
 }
 
-pub fn dashboard() -> Result<()> {
+pub fn dashboard(connection: &Connection) -> Result<()> {
     screen(|t| {
-        busy(t, "LM Studio", "モデルを取得中")?;
-        let mut c = Catalog::read()?;
+        busy(t, "LM Studio", tr!(reading))?;
+        let mut c = connection.catalog()?;
         let mut v = View::default();
         loop {
-            v.stats = Stats::get();
+            v.stats = Stats::get(&c.source);
             let mut last = Instant::now();
             let (b, selected) = loop {
                 let items = v.items(&c);
                 v.pos = v.pos.min(items.len().saturating_sub(1));
                 t.draw(|f| v.draw(f, &c, &items))?;
                 if !event::poll(Duration::from_secs(3))? {
-                    v.stats = Stats::get();
+                    v.stats = Stats::get(&c.source);
                     last = Instant::now();
                     continue;
                 }
                 let key = event_key(t)?;
-                if key == K::Char('\x03') {
-                    return Ok(());
-                }
-                if v.help {
-                    if matches!(key, K::Esc | K::Char('?' | 'q') | K::Enter) {
-                        v.help = false
+                let size = t.size()?;
+                if size.width < 32 || size.height < 10 {
+                    if matches!(key, K::Char('q' | '\x03')) {
+                        return Ok(());
                     }
                     continue;
+                }
+                if key == K::Char('\x03') {
+                    return Ok(());
                 }
                 if v.search {
                     match key {
@@ -553,7 +679,18 @@ pub fn dashboard() -> Result<()> {
                         v.query.clear();
                         v.pos = 0
                     }
-                    K::Char('?') => v.help = true,
+                    K::Char('?') => {
+                        notice(t, tr!(help), &i18n::guide(&c.source))?;
+                        continue;
+                    }
+                    K::Char('L') => {
+                        if let Err(e) = i18n::picker(t) {
+                            if e.to_string() != tr!(canceled) {
+                                notice(t, tr!(language), &e.to_string())?
+                            }
+                        }
+                        continue;
+                    }
                     K::Char(
                         'F' | 'w' | 'q' | 'r' | 'D' | 'U' | 'n' | 'i' | 'd' | 's' | 'u' | 'p' | 'e',
                     )
@@ -564,7 +701,7 @@ pub fn dashboard() -> Result<()> {
                     _ => (),
                 }
                 if last.elapsed() > Duration::from_secs(5) {
-                    v.stats = Stats::get();
+                    v.stats = Stats::get(&c.source);
                     last = Instant::now()
                 }
             };
@@ -572,14 +709,14 @@ pub fn dashboard() -> Result<()> {
                 return Ok(());
             }
             if b != b'r' {
-                if let Err(e) = action(t, b, &c, selected.as_ref()) {
-                    if e.to_string() != "キャンセル" {
-                        notice(t, "操作を中止しました", &e.to_string())?
+                if let Err(e) = action(connection, t, b, &c, selected.as_ref()) {
+                    if e.to_string() != tr!(canceled) {
+                        notice(t, tr!(stopped_action), &e.to_string())?
                     }
                 }
             }
-            busy(t, "LM Studio", "更新中")?;
-            c = Catalog::read()?;
+            busy(t, "LM Studio", tr!(refreshing))?;
+            c = connection.catalog()?;
             if let Some(m) = selected {
                 v.pos = v.items(&c).iter().position(|x| same(x, &m)).unwrap_or(0)
             }
@@ -612,58 +749,24 @@ pub fn settings(
     let mut replace = true;
     let mut error = "";
     loop {
-        t.draw(|f| {
-            let a = f.area();
-            f.render_widget(Block::new().bg(BG), a);
-            let area = center(a, 62, 12);
-            let b = panel(
-                if estimate {
-                    "メモリ見積もり"
-                } else {
-                    "ロード設定"
-                },
-                MINT,
-            );
-            let r = b.inner(area);
-            f.render_widget(b, area);
-            line(f, r, 0, format!(" {}", text(m, "modelKey")).fg(TEXT).bold());
-            let current = prior
-                .map(|p| format!("現在 {} ×{}  /  ", p["contextLength"], p["parallel"]))
-                .unwrap_or_default();
-            line(f, r, 1, format!(" {current}最大 {max} tokens").fg(DIM));
-            for (i, name) in ["コンテキスト長", "並列数"].iter().enumerate() {
-                let hot = pos == i;
-                let value = format!(
-                    " {}  {name}   {} {} ",
-                    if hot { "›" } else { " " },
-                    fields[i],
-                    if hot { "▏" } else { "" }
-                );
-                line(
-                    f,
-                    r,
-                    3 + 2 * i as u16,
-                    if hot {
-                        value.fg(MINT).bg(PICK).bold()
-                    } else {
-                        value.fg(TEXT)
-                    },
-                );
-            }
-            line(f, r, 6, error.fg(GOLD));
-            line(f, r, 7, " 数字で入力   ← → 調整   Tab 項目移動".fg(DIM));
-            line(
-                f,
-                r,
-                8,
-                if pos == 0 {
-                    " Enter 次へ   Esc 戻る".fg(BLUE)
-                } else {
-                    " Enter 見積もりへ   Esc 戻る".fg(BLUE)
-                },
-            );
-        })?;
+        let current = prior
+            .map(|p| tr!(current, p["contextLength"], p["parallel"]))
+            .unwrap_or_default();
+        let form = Form {
+            model: text(m, "modelKey"),
+            current,
+            max,
+            estimate,
+            fields: &fields,
+            pos,
+            error,
+        };
+        t.draw(|f| form.draw(f))?;
         let key = event_key(t)?;
+        let size = t.size()?;
+        if (size.width < 32 || size.height < 10) && !matches!(key, K::Esc | K::Char('q' | '\x03')) {
+            continue;
+        }
         let cap = [max, u32::MAX.into()][pos];
         match key {
             K::Esc | K::Char('q' | '\x03') => return Ok(None),
@@ -700,12 +803,12 @@ pub fn settings(
                 let p = fields[1].parse::<u32>().unwrap_or(0);
                 if n == 0 || n > max {
                     pos = 0;
-                    error = " 長さが範囲外です"
+                    error = tr!(range)
                 } else if pos == 0 {
                     pos = 1;
                     error = ""
                 } else if p == 0 {
-                    error = " 並列数は1以上です"
+                    error = tr!(min_parallel)
                 } else {
                     return Ok(Some((n, p.into())));
                 }
@@ -716,19 +819,146 @@ pub fn settings(
     }
 }
 
+struct Form<'a> {
+    model: String,
+    current: String,
+    max: u64,
+    estimate: bool,
+    fields: &'a [String; 2],
+    pos: usize,
+    error: &'a str,
+}
+impl Form<'_> {
+    fn draw(&self, f: &mut Frame) {
+        if too_small(f) {
+            return;
+        }
+        let area = center(f.area(), 76, 15);
+        let title = if self.estimate {
+            tr!(estimate)
+        } else {
+            tr!(settings)
+        };
+        let b = panel(title, MINT);
+        let r = b.inner(area);
+        f.render_widget(b, area);
+        let w = r.width as usize;
+        let compact = r.height < 11 || w < 58;
+        let max = if self.max == u32::MAX as u64 {
+            "—".to_owned()
+        } else {
+            self.max.to_string()
+        };
+        let maximum = tr!(maximum, current = self.current, max = max);
+        let info = if cells(&maximum) > w {
+            format!("1 … {max}")
+        } else {
+            maximum
+        };
+        line(f, r, 0, fit(&self.model, w).fg(TEXT));
+        line(f, r, 1, info.fg(DIM));
+        for (i, name) in [tr!(context), tr!(parallel)].iter().enumerate() {
+            let hot = self.pos == i;
+            let label = if cells(name) + 16 > w {
+                [tr!(length), tr!(parallel_short)][i]
+            } else {
+                name
+            };
+            let value = format!(
+                "{} {label}  {}{}",
+                if hot { "›" } else { " " },
+                self.fields[i],
+                if hot { "▏" } else { "" }
+            );
+            line(
+                f,
+                r,
+                if compact {
+                    2 + i as u16
+                } else {
+                    3 + 2 * i as u16
+                },
+                if hot {
+                    value.fg(MINT).bg(PICK).bold()
+                } else {
+                    value.fg(TEXT)
+                },
+            );
+        }
+        let hint = if self.pos == 0 {
+            tr!(next)
+        } else {
+            tr!(review)
+        };
+        let mut y = if compact { 4 } else { 6 };
+        let errors = wrap_cells(self.error, w);
+        let keys = wrap_cells(hint, w);
+        let tips = wrap_cells(tr!(edit_hint), w);
+        for s in errors.iter() {
+            line(f, r, y, s.clone().fg(GOLD));
+            y += 1
+        }
+        if y as usize + keys.len() + tips.len() <= r.height as usize {
+            for s in tips {
+                line(f, r, y, s.fg(DIM));
+                y += 1
+            }
+        } else if y as usize + keys.len() < r.height as usize {
+            line(f, r, y, "0–9  ← →  Tab".fg(DIM));
+            y += 1;
+        }
+        for s in keys {
+            line(f, r, y, s.fg(BLUE));
+            y += 1
+        }
+    }
+}
+fn too_small(f: &mut Frame) -> bool {
+    let a = f.area();
+    if a.width < 32 || a.height < 10 {
+        f.render_widget(
+            Paragraph::new(tr!(resize))
+                .fg(GOLD)
+                .wrap(Wrap { trim: false }),
+            a,
+        );
+        true
+    } else {
+        false
+    }
+}
+fn wrap_cells(text: &str, w: usize) -> Vec<String> {
+    let mut out = vec![];
+    let mut rest = text;
+    loop {
+        let mut end = 0;
+        let mut space = None;
+        for (i, c) in rest.char_indices() {
+            let next = i + c.len_utf8();
+            if cells(&rest[..next]) > w {
+                break;
+            }
+            if c.is_whitespace() && i > 0 {
+                space = Some(i)
+            }
+            end = next;
+        }
+        if end == rest.len() {
+            break;
+        }
+        let split = space.unwrap_or(end);
+        out.push(rest[..split].to_owned());
+        rest = rest[split..].trim_start();
+    }
+    out.push(rest.into());
+    out
+}
 pub fn busy(t: &mut Screen, title: &str, msg: &str) -> Result<()> {
     t.draw(|f| {
-        let a = center(f.area(), 72, 5);
-        f.render_widget(
-            Paragraph::new(format!("\n  {}", clean(msg)))
-                .fg(TEXT)
-                .block(panel(title, MINT)),
-            a,
-        )
+        draw_page(f, title, &rows(msg), "", &mut 0);
     })?;
     Ok(())
 }
-
 fn page(
     t: &mut Screen,
     title: &str,
@@ -737,41 +967,87 @@ fn page(
     offset: &mut usize,
 ) -> Result<bool> {
     let mut bottom = false;
-    t.draw(|f| {
-        let a = center(f.area(), 88, rows.len() as u16 + 7);
-        let b = panel(title, MINT);
-        let r = b.inner(a);
-        f.render_widget(b, a);
-        let mut lines = Vec::new();
-        for (s, color) in rows {
-            let mut part = String::new();
-            for ch in s.chars() {
-                if Line::from(format!("{part}{ch}")).width() > r.width.saturating_sub(2) as usize {
-                    lines.push(Line::from(format!(" {part}")).fg(*color));
-                    part.clear()
-                }
-                part.push(ch)
-            }
-            lines.push(Line::from(format!(" {part}")).fg(*color));
-        }
-        let h = r.height.saturating_sub(2) as usize;
-        let limit = lines.len().saturating_sub(h);
-        *offset = (*offset).min(limit);
-        bottom = *offset == limit;
-        for (i, l) in lines.into_iter().skip(*offset).take(h).enumerate() {
-            line(f, r, i as u16, l)
-        }
-        if limit > 0 {
-            line(
-                f,
-                r,
-                h as u16,
-                format!(" ↑↓ スクロール  {}/{}", *offset + 1, limit + 1).fg(DIM),
-            )
-        }
-        line(f, r, h as u16 + 1, format!(" {footer}").fg(MINT).bold())
-    })?;
+    t.draw(|f| bottom = draw_page(f, title, rows, footer, offset))?;
     Ok(bottom)
+}
+fn draw_page(
+    f: &mut Frame,
+    title: &str,
+    rows: &[(String, Color)],
+    footer: &str,
+    offset: &mut usize,
+) -> bool {
+    if too_small(f) {
+        return false;
+    }
+    let width = if footer.is_empty() { 72 } else { 88 };
+    let w = f.area().width.min(width) as usize - 4;
+    let mut lines = vec![];
+    let heading = if cells(title) > w {
+        for part in wrap_cells(title, w) {
+            lines.push(Line::from(part).fg(MINT).bold())
+        }
+        "lmsdeck"
+    } else {
+        title
+    };
+    for (s, color) in rows {
+        for part in s
+            .lines()
+            .chain(s.is_empty().then_some(""))
+            .flat_map(|l| wrap_cells(l, w))
+        {
+            lines.push(Line::from(part).fg(*color))
+        }
+    }
+    let mut hints = vec![];
+    let keys = if let Some((input, keys)) = footer.split_once('\n') {
+        let value = if cells(input) > w {
+            let mut tail = String::new();
+            for c in input.chars().rev() {
+                if cells(&tail) + cells(&c.to_string()) > w - 1 {
+                    break;
+                }
+                tail.insert(0, c);
+            }
+            format!("…{tail}")
+        } else {
+            input.into()
+        };
+        hints.push(value);
+        keys
+    } else {
+        footer
+    };
+    let parts = keys.split("  ").map(str::to_owned).collect::<Vec<_>>();
+    for part in pack(&parts, w) {
+        hints.extend(wrap_cells(&part, w))
+    }
+    let a = center(
+        f.area(),
+        width,
+        (lines.len() + hints.len() + 4).min(u16::MAX as usize) as u16,
+    );
+    let b = panel(heading, MINT);
+    let r = b.inner(a);
+    f.render_widget(b, a);
+    let h = (r.height as usize).saturating_sub(hints.len() + 1);
+    let limit = lines.len().saturating_sub(h);
+    *offset = (*offset).min(limit);
+    for (i, l) in lines.into_iter().skip(*offset).take(h).enumerate() {
+        line(f, r, i as u16, l)
+    }
+    if limit > 0 {
+        let mut scroll = tr!(scroll, *offset + 1, limit + 1);
+        if cells(&scroll) > w {
+            scroll = format!("↑↓ {}/{}", *offset + 1, limit + 1)
+        }
+        line(f, r, h as u16, scroll.fg(DIM))
+    }
+    for (i, hint) in hints.into_iter().enumerate() {
+        line(f, r, (h + 1 + i) as u16, hint.fg(MINT).bold())
+    }
+    h > 0 && *offset == limit
 }
 fn nav(t: &mut Screen, offset: &mut usize) -> Result<K> {
     match event_key(t)? {
@@ -791,10 +1067,10 @@ fn rows(msg: &str) -> Vec<(String, Color)> {
 pub fn notice(t: &mut Screen, title: &str, msg: &str) -> Result<()> {
     let mut offset = 0;
     loop {
-        page(t, title, &rows(msg), "Enter で一覧へ", &mut offset)?;
+        page(t, title, &rows(msg), tr!(return_list), &mut offset)?;
         if matches!(
             nav(t, &mut offset)?,
-            K::Esc | K::Enter | K::Char('q' | '\x03')
+            K::Esc | K::Enter | K::Char('q' | '?' | '\x03')
         ) {
             return Ok(());
         }
@@ -808,11 +1084,11 @@ pub fn input(t: &mut Screen, title: &str, msg: &str) -> Result<String> {
             t,
             title,
             &rows(msg),
-            &format!("› {s}▏   Enter 確定  Esc 戻る"),
+            &format!("› {s}▏\n{}", tr!(enter_code)),
             &mut offset,
         )?;
         match nav(t, &mut offset)? {
-            K::Esc | K::Char('\x03') => return Err("キャンセル".into()),
+            K::Esc | K::Char('\x03') => return Err(tr!(canceled).into()),
             K::Char(c) if !c.is_control() => s.push(c),
             K::Backspace => {
                 s.pop();
@@ -826,13 +1102,7 @@ pub fn input(t: &mut Screen, title: &str, msg: &str) -> Result<String> {
 pub fn confirm(t: &mut Screen, msg: &str) -> Result<bool> {
     let mut offset = 0;
     loop {
-        let end = page(
-            t,
-            "実行確認",
-            &rows(msg),
-            "y 実行   Enter / Esc 中止",
-            &mut offset,
-        )?;
+        let end = page(t, tr!(confirm), &rows(msg), tr!(yes_no), &mut offset)?;
         match nav(t, &mut offset)? {
             K::Char('y') if end => return Ok(true),
             K::Esc | K::Enter | K::Char('n' | 'q' | '\x03') => return Ok(false),
@@ -840,30 +1110,52 @@ pub fn confirm(t: &mut Screen, msg: &str) -> Result<bool> {
         }
     }
 }
+pub fn refresh_job(t: &mut Screen, msg: &str) -> Result<bool> {
+    let mut offset = 0;
+    loop {
+        page(
+            t,
+            tr!(install),
+            &rows(msg),
+            &format!("r {}  Esc {}", tr!(refresh), tr!(back)),
+            &mut offset,
+        )?;
+        match nav(t, &mut offset)? {
+            K::Char('r') => return Ok(true),
+            K::Esc | K::Enter | K::Char('q' | '\x03') => return Ok(false),
+            _ => (),
+        }
+    }
+}
 pub fn install(t: &mut Screen) -> Result<()> {
-    let s = input(
-        t,
-        "インストール",
-        "モデル名 / Hugging Face URL\n次に LM Studio で配布元と量子化版を選択",
-    )?;
+    let s = input(t, tr!(install), tr!(install_prompt))?;
     if s.is_empty() {
         return Ok(());
     }
     download(t, &s)
 }
 pub fn download(t: &mut Screen, s: &str) -> Result<()> {
-    let mut cmd = lms();
+    let mut cmd = lms()?;
     cmd.args(["get", "--select", safe_arg(s)?]);
     if !with_shell(t, || cmd.status())?.success() {
-        return Err("ダウンロードを中止しました".into());
+        return Err(tr!(download_cancel).into());
     }
-    notice(t, "ダウンロード処理終了", s)
+    notice(t, tr!(download_done), s)
 }
 
 pub enum Decision {
     Edit,
     Cancel,
     Apply,
+}
+fn table_row(label: &str, before: &str, after: &str, change: &str) -> String {
+    let mut s = String::new();
+    for v in [label, before, after] {
+        s.push_str(v);
+        s.push_str(&" ".repeat(16usize.saturating_sub(cells(v)).max(1)))
+    }
+    s.push_str(change);
+    s
 }
 pub struct Review<'a> {
     pub model: &'a Value,
@@ -884,9 +1176,9 @@ impl Review<'_> {
                 format!(
                     "{}  {}   {}",
                     if self.estimate {
-                        "比較元"
+                        tr!(base)
                     } else {
-                        "先に解放"
+                        tr!(release_first)
                     },
                     text(p, "identifier"),
                     text(p, "status")
@@ -894,71 +1186,51 @@ impl Review<'_> {
                 GOLD,
             ));
         } else {
-            lines.push(("追加ロード  ·  現在のモデルは維持".into(), DIM))
+            lines.push((tr!(keep).into(), DIM))
         }
         lines.push((
-            "項目            現在            変更後          差分".into(),
+            table_row(tr!(metric), tr!(before), tr!(after), tr!(change)),
             BLUE,
         ));
         for (label, key, n) in [
-            ("長さ    ", "contextLength", self.ctx),
-            ("並列数  ", "parallel", self.parallel),
+            (tr!(length), "contextLength", self.ctx),
+            (tr!(parallel_short), "parallel", self.parallel),
         ] {
             let old = self.old.and_then(|p| p[key].as_u64());
             let before = old.map(|i| i.to_string()).unwrap_or_else(|| "—".into());
             let diff = old
                 .map(|i| format!("{:+}", n as i128 - i as i128))
                 .unwrap_or_else(|| "—".into());
-            lines.push((format!("{label}        {before:<16}{n:<16}{diff}"), TEXT))
+            lines.push((table_row(label, &before, &n.to_string(), &diff), TEXT))
         }
         let prev = self.previous.and_then(|a| a.total);
         for (label, a, b) in [
-            ("合計推定", prev, x.total),
-            ("GPU 推定", self.previous.and_then(|a| a.gpu), x.gpu),
+            (tr!(total_est), prev, x.total),
+            (tr!(gpu_est), self.previous.and_then(|a| a.gpu), x.gpu),
         ] {
             let delta = if self.old.is_none() { Some(0.) } else { a };
-            lines.push((
-                format!(
-                    "{label}        {:<16}{:<16}{}",
-                    gib(a),
-                    gib(b),
-                    change(delta, b)
-                ),
-                MINT,
-            ))
+            lines.push((table_row(label, &gib(a), &gib(b), &change(delta, b)), MINT))
         }
         let baseline = if self.old.is_none() { Some(0.) } else { prev };
         let delta = x.total.zip(baseline).map(|(b, a)| b - a);
-        lines.push((
-            "GPU は内数。現在のメモリは現設定からの推定値です。".into(),
-            DIM,
-        ));
+        lines.push((tr!(includes_gpu).into(), DIM));
         for (i, s) in estimate::memory(delta).into_iter().enumerate() {
             lines.push((s, if i == 0 { BLUE } else { DIM }))
         }
         if !x.success {
-            lines.push(("見積もりコマンド失敗 · 実行不可".into(), GOLD))
+            lines.push((tr!(estimate_error).into(), GOLD))
         } else if x.report.contains("fail to load") {
-            lines.push((
-                "警告  LM Studio は保護設定によりロード失敗と予測".into(),
-                GOLD,
-            ));
+            lines.push((tr!(guard_warning).into(), GOLD));
             if self.old.is_some() {
-                lines.push((
-                    "現モデルの解放前の判定です。解放後の成功は未確定です。".into(),
-                    GOLD,
-                ))
+                lines.push((tr!(before_unload).into(), GOLD))
             }
         } else if x.warning() {
-            lines.push(("保護判定を確認できません".into(), GOLD))
+            lines.push((tr!(no_guard).into(), GOLD))
         } else {
-            lines.push(("LM Studio  ·  ロード可能の見込み".into(), MINT))
+            lines.push((tr!(likely).into(), MINT))
         }
         if self.old.is_some() && !self.estimate {
-            lines.push((
-                "再ロードで会話のキャッシュは失われます。失敗時は復旧を試みます。".into(),
-                DIM,
-            ))
+            lines.push((tr!(reload_warn).into(), DIM))
         }
         lines
     }
@@ -970,19 +1242,15 @@ impl Review<'_> {
         let original = rows(&self.candidate.report);
         loop {
             let keys = if raw {
-                "v 比較に戻る"
+                tr!(back_compare)
             } else if allow {
-                "y 実行   e 再編集   v 原文   Esc 中止"
+                tr!(apply)
             } else {
-                "e 再編集   v 原文   Enter 一覧へ"
+                tr!(edit)
             };
             let end = page(
                 t,
-                if raw {
-                    "LM Studio  ·  原文"
-                } else {
-                    "メモリ見積もり  /  比較"
-                },
+                if raw { tr!(raw) } else { tr!(compare) },
                 if raw { &original } else { &lines },
                 keys,
                 &mut offset,
@@ -999,7 +1267,7 @@ impl Review<'_> {
                 }
                 K::Char('e') => return Ok(Decision::Edit),
                 K::Char('y') if !raw && allow && end => {
-                    let warning = "保護設定による拒否の可能性があります。\n既存モデルを解放する場合、復元できない可能性があります。\n保護設定を維持したまま試しますか？";
+                    let warning = tr!(retry_guard);
                     if !self.candidate.warning() || confirm(t, warning)? {
                         return Ok(Decision::Apply);
                     }
@@ -1017,8 +1285,86 @@ mod tests {
     use ratatui::backend::TestBackend;
     use serde_json::json;
     #[test]
+    fn localized_text_wraps_without_loss() {
+        for &(code, _) in i18n::LANGUAGES {
+            let data = std::fs::read_to_string(format!("locales/{code}.json")).unwrap();
+            let messages: std::collections::BTreeMap<String, String> =
+                serde_json::from_str(&data).unwrap();
+            for (key, value) in messages {
+                for text in value.lines() {
+                    for width in [28, 44, 76, 84] {
+                        let lines = wrap_cells(text, width);
+                        assert!(
+                            lines.iter().all(|l| cells(l) <= width),
+                            "{code} {key} at {width}"
+                        );
+                        assert_eq!(
+                            lines.concat().split_whitespace().collect::<String>(),
+                            text.split_whitespace().collect::<String>(),
+                            "{code} {key}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    const SIZES: &[(u16, u16)] = &[
+        (32, 24),
+        (101, 19),
+        (80, 15),
+        (64, 10),
+        (102, 20),
+        (59, 15),
+        (120, 24),
+        (80, 24),
+        (48, 16),
+        (32, 10),
+        (24, 8),
+    ];
+    #[test]
+    fn api_bindings_and_layout() {
+        let mut v = View::default();
+        for &(language, _) in i18n::LANGUAGES {
+            i18n::select(language).unwrap();
+            for kind in [api::Kind::Native, api::Kind::Legacy, api::Kind::OpenAI] {
+                let c = Catalog::new(
+                    vec![json!({"modelKey":"模型/large-α-test","publisher":"例","type":"llm"})],
+                    vec![],
+                    Source::Api(
+                        kind,
+                        "https://server.example:4443/long/reverse-proxy/prefix".into(),
+                    ),
+                );
+                let keys = i18n::bindings(&c.source);
+                assert!(!keys
+                    .iter()
+                    .any(|(key, _)| matches!(*key, "D" | "d" | "p" | "s" | "U" | "n" | "e" | "u")));
+                assert_eq!(
+                    keys.iter().any(|(k, _)| *k == "F"),
+                    kind == api::Kind::Native
+                );
+                v.stats = Stats::get(&c.source);
+                assert!(v.stats.ram.is_none() && v.stats.storage.is_none());
+                for &(w, h) in SIZES {
+                    let mut t = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
+                    let frame = t.draw(|f| v.draw(f, &c, &v.items(&c))).unwrap();
+                    let screen = frame
+                        .buffer
+                        .content
+                        .iter()
+                        .map(|c| c.symbol())
+                        .collect::<String>();
+                    if w >= 32 && h >= 10 {
+                        assert!(screen.contains(kind.label()), "{language} {w}x{h} {screen}");
+                        assert!(!screen.contains("null"));
+                    }
+                }
+            }
+        }
+    }
+    #[test]
     fn responsive() {
-        let m = json!({"modelKey":"qwen3.8-flash-next-uncensored","displayName":"Qwen3.8 Flash Next Uncensored","format":"gguf","quantization":{"name":"Q4_K_M"},"sizeBytes":119200000000u64,"maxContextLength":262144});
+        let m = json!({"modelKey":"publisher/long-model-name-7b","displayName":"Sample Text Model 7B","format":"gguf","quantization":{"name":"Q4_K_M"},"sizeBytes":119200000000u64,"maxContextLength":262144});
         let mut x = m.clone();
         x["status"] = json!("idle");
         x["identifier"] = json!("local");
@@ -1027,34 +1373,117 @@ mod tests {
         let c = Catalog {
             models: vec![m],
             active: vec![x],
-            offline: false,
+            source: Source::Local,
         };
-        let mut v = View::default();
-        for (w, h) in [(120, 24), (80, 24), (48, 16), (32, 10), (24, 8)] {
-            let mut t = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
-            t.draw(|f| v.draw(f, &c, &v.items(&c))).unwrap();
-            let buf = t.backend().buffer();
-            let rows = buf
-                .content
-                .chunks(w as usize)
-                .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
-                .collect::<Vec<_>>()
-                .join("\n");
-            assert!(rows.contains("lmsdeck"));
-            if w >= 80 {
-                assert!(rows.contains("131072"));
-                assert!(rows.contains("119.2 GB"))
+        let mut v = View {
+            stats: Stats {
+                wired: Some(48.2),
+                ram: Some(128.),
+                storage: Some(storage::Disk {
+                    total: 4_000_000_000_000,
+                    used: 3_900_000_000_000,
+                    free: 100_000_000_000,
+                }),
+            },
+            ..View::default()
+        };
+        for &(code, _) in i18n::LANGUAGES {
+            i18n::select(code).unwrap();
+            v.query.clear();
+            for &(w, h) in SIZES {
+                let mut t = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
+                t.draw(|f| v.draw(f, &c, &v.items(&c))).unwrap();
+                let buf = t.backend().buffer();
+                let rows = buf
+                    .content
+                    .chunks(w as usize)
+                    .map(|row| row.iter().map(|c| c.symbol()).collect::<String>())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(rows.contains("lmsdeck"));
+                if w >= 80 {
+                    assert!(rows.contains("131072"));
+                    assert!(rows.contains("119.2 GB"))
+                }
+                if w >= 32 {
+                    let normalize = |s: &str| s.split_whitespace().collect::<String>();
+                    for key in [
+                        format!("? {}", tr!(help_short)),
+                        format!("L {}", tr!(language)),
+                        format!("q {}", tr!(quit)),
+                    ] {
+                        assert!(
+                            normalize(&rows).contains(&normalize(&key)),
+                            "{code} {key} {rows}"
+                        );
+                    }
+                    v.search = true;
+                    v.query = "日本語🦀".repeat(40);
+                    t.draw(|f| v.draw(f, &c, &[])).unwrap();
+                    v.search = false;
+                    v.query.clear();
+                    for pos in 0..2 {
+                        let form = Form {
+                            model: "長".repeat(100),
+                            current: tr!(current, 262144, 12),
+                            max: 1048576,
+                            estimate: pos == 0,
+                            fields: &["1234567890".into(), "4294967295".into()],
+                            pos,
+                            error: [tr!(range), tr!(min_parallel)][pos],
+                        };
+                        assert!(
+                            cells([tr!(estimate), tr!(settings)][pos]) <= w as usize - 4,
+                            "{code}"
+                        );
+                        t.draw(|f| form.draw(f)).unwrap();
+                    }
+                    let msg = format!(
+                        "{}\n{}\n{}\nEND",
+                        i18n::help(),
+                        tr!(retry_guard),
+                        "模型".repeat(80)
+                    );
+                    let body = super::rows(&msg);
+                    for footer in [
+                        tr!(apply),
+                        tr!(edit),
+                        tr!(yes_no),
+                        tr!(return_list),
+                        &format!("› {}XYZ▏\n{}", "語".repeat(80), tr!(enter_code)),
+                    ] {
+                        let mut off = 0;
+                        t.draw(|f| assert!(!draw_page(f, tr!(compare), &body, footer, &mut off)))
+                            .unwrap();
+                        off = usize::MAX;
+                        let frame = t
+                            .draw(|f| assert!(draw_page(f, tr!(compare), &body, footer, &mut off)))
+                            .unwrap();
+                        let screen = frame
+                            .buffer
+                            .content
+                            .iter()
+                            .map(|c| c.symbol())
+                            .collect::<String>();
+                        assert!(screen.contains("END"));
+                        if footer.starts_with('›') {
+                            assert!(screen.contains("XYZ▏"))
+                        }
+                        for key in footer.lines().last().unwrap().split("  ") {
+                            assert!(
+                                normalize(&screen).contains(&normalize(key)),
+                                "{code} {key} {screen}"
+                            )
+                        }
+                    }
+                }
+
+                t.draw(|f| v.draw(f, &c, &[])).unwrap();
             }
-            if w == 80 {
-                println!("{rows}")
-            }
-            v.help = true;
-            t.draw(|f| v.draw(f, &c, &[])).unwrap();
-            v.help = false;
+            v.query = "PUBLISHER".into();
+            assert_eq!(v.items(&c).len(), 1);
+            v.query = "missing".into();
+            assert!(v.items(&c).is_empty());
         }
-        v.query = "QWEN".into();
-        assert_eq!(v.items(&c).len(), 1);
-        v.query = "missing".into();
-        assert!(v.items(&c).is_empty());
     }
 }

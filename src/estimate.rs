@@ -60,10 +60,10 @@ impl Estimate {
             .find_map(|l| l.trim().strip_prefix("Model:"))
             .map(str::trim);
         if (ambiguous || actual.is_some()) && actual != Some(field(m, "modelKey")) {
-            return Err("LM Studio が別のモデルを選択したため中止しました".into());
+            return Err(tr!(mismatch).into());
         }
         if !success && report.is_empty() {
-            return Err("見積もりに失敗しました".into());
+            return Err(tr!(estimate_failed).into());
         }
         let total = amount(&report, "Estimated Total Memory:");
         let gpu = amount(&report, "Estimated GPU Memory:");
@@ -91,7 +91,21 @@ pub fn change(before: Option<f64>, after: Option<f64>) -> String {
         .map(|(b, a)| format!("{:+.2} GiB", b - a))
         .unwrap_or_else(|| "—".into())
 }
-pub fn linux_ram() -> Option<(f64, f64)> {
+#[cfg(windows)]
+pub fn system_ram() -> Option<(f64, f64)> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut status = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: pass a writable, fully initialized struct with the required size.
+    if unsafe { GlobalMemoryStatusEx(&mut status) } == 0 {
+        return None;
+    }
+    Some((status.ullTotalPhys as f64, status.ullAvailPhys as f64))
+}
+#[cfg(unix)]
+pub fn system_ram() -> Option<(f64, f64)> {
     if !cfg!(target_os = "linux") {
         return None;
     }
@@ -108,16 +122,19 @@ pub fn linux_ram() -> Option<(f64, f64)> {
     Some((bytes("MemTotal:")?, bytes("MemAvailable:")?))
 }
 pub fn memory(delta: Option<f64>) -> Vec<String> {
-    if let Some((total, avail)) = linux_ram() {
+    if let Some((total, avail)) = system_ram() {
         return vec![
-            format!(
-                "RAM {}   利用可能 {}   変更後の参考値 {}",
+            tr!(
+                available,
                 gib(Some(total / GIB)),
                 gib(Some(avail / GIB)),
                 gib(delta.map(|d| avail / GIB - d))
             ),
-            "GPU 専用 VRAM は含みません。".into(),
+            tr!(vram).into(),
         ];
+    }
+    if !cfg!(target_os = "macos") {
+        return vec![tr!(unavailable).into()];
     }
     let vm = ui::read("/usr/bin/vm_stat", &[]);
     let page = vm
@@ -144,30 +161,26 @@ pub fn memory(delta: Option<f64>) -> Vec<String> {
         .split_once("used =")
         .and_then(|(_, s)| s.split_whitespace().next())
         .unwrap_or("—");
-    let cfg: Value = fs::read(home().join("settings.json"))
+    let cfg: Value = home()
         .ok()
+        .and_then(|dir| fs::read(dir.join("settings.json")).ok())
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
     let mode = field(&cfg["modelLoadingGuardrails"], "mode");
     vec![
-        format!(
-            "変更後の余裕（参考）  {}   保護設定  {}",
+        tr!(
+            margin,
             gib(margin),
             if mode.is_empty() { "—" } else { mode }
         ),
-        format!(
-            "空き {}   非アクティブ {}   RAM {}",
-            gib(free),
-            gib(inactive),
-            gib(ram)
-        ),
-        format!(
-            "固定 {}   圧縮領域 {}   スワップ使用 {}",
+        tr!(free_ram, gib(free), gib(inactive), gib(ram)),
+        tr!(
+            swap,
             gib(count("Pages wired down:")),
             gib(count("Pages occupied by compressor:")),
             used
         ),
-        "余裕 ≈ 空き + 非アクティブ − 推定増分。全量回収やロード成功の保証なし。".into(),
+        tr!(reclaim).into(),
     ]
 }
 #[cfg(test)]

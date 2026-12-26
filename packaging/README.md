@@ -1,10 +1,6 @@
-# lmsdeck 配布手順
+# Packaging lmsdeck
 
-公開前の候補。リポジトリ名は lmsdeck、Homebrew Tap は homebrew-tap を想定。GitHub Actions はテストと成果物の作成まで行う。外部公開・鍵の生成・署名・レジストリへの書き込みは行わない。
-
-## ビルド
-
-macOS に Rust stable、Xcode Command Line Tools、Python 3、Ruby、npm を用意する。リポジトリ直下で実行する。ecoopnet はリリースの所有者に合わせる。
+Build from a clean checkout on macOS with stable Rust, Xcode Command Line Tools, Zig 0.15.2 on PATH, Python 3, OpenSSL, Ruby and npm. Run these commands from the repository root. Replace `ecoopnet` if you maintain a fork.
 
 ```sh
 rustup target add aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
@@ -12,17 +8,24 @@ cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked --release
+python3 api_smoke.py
+python3 portable_smoke.py
+python3 language_smoke.py
 python3 smoke.py
 python3 hub_smoke.py
 packaging/build.sh ecoopnet
 cargo package --locked
 ```
 
-dist/release に 4 種類の tar.gz、Debian 用 .deb 2 種類、全 4 環境を含む npm/Bun 共通の .tgz 1 件、Homebrew Formula、SHA256SUMS ができる。Linux は musl 静的リンク。npm はシェルから同梱バイナリを起動し、インストール時に外部から実行ファイルを取得しない。テスト用にダミーの LM Studio と配布元を使う。実モデル・秘密情報は含めない。
+The build creates four standalone archives, two Debian packages, one npm/Bun archive, a Homebrew formula and SHA256SUMS under `dist/release`. The Linux executables use musl. The npm launcher selects a bundled binary without downloading code during installation. The workflow builds and tests artifacts without publishing them.
 
-## リリース前の確認
+## Windows
 
-1. 所有者、MIT ライセンス、依存ライセンス、配布名、タグ、連絡先を確認する。Debian の Maintainer は生成時に GitHub 所有者の noreply アドレスを仮指定している。必要なら packaging/release.py で変更する。macOS の Developer ID 署名と公証は別作業。署名を追加する場合は必ずアーカイブ生成前に行う。
-2. コミット済みのクリーンなソースで生成し、SHA256SUMS を再検証する。各 OS で --version、--help、--disk、--ssh を確認する。npm と Bun は同じ .tgz を使う。Cargo の内容は cargo package --list で確認する。
-3. 公開承認後に GitHub のタグ v<バージョン> の Releases に各ファイルを配置し、Formula が参照する 4 URL とハッシュを確認する。Formula は homebrew-tap/Formula/lmsdeck.rb に置く。npm と crates.io は別の公開先。公開前に各アカウントと名前の使用可否を再確認する。
-4. Debian 系はダウンロードしたファイルを sudo apt install ./ファイル名.deb で導入できる。apt install lmsdeck で継続配信するには、別途 APT リポジトリと署名鍵、公開鍵の配布先が必要。
+The Windows jobs build and test a native executable on each architecture using stable MSVC Rust. Run `python packaging/windows.py` after the native release build to validate the PE header, verify the version and create the ZIP. Use the Windows ZIPs from the same commit as the Unix builds. Include the ZIPs, source archive and Cargo package when computing the final release checksums.
+
+## Release checklist
+
+1. Verify the version, licenses, repository owner, Debian maintainer address and package names. Complete any macOS signing and notarization before packaging.
+2. Check the Cargo file list with `cargo package --list`. Verify checksums and test the archives, language selection, SSH and local commands on each platform.
+3. After approval, attach the artifacts to the matching GitHub release tag. Verify all four archive URLs and hashes before updating `homebrew-tap/Formula/lmsdeck.rb`. npm and crates.io require separate publication and account checks.
+4. Use `sudo apt install ./<filename>.deb` for a downloaded Debian package. Bare package names require a separately maintained signed APT repository.

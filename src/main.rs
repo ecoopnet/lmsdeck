@@ -1,6 +1,11 @@
+include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 mod activity;
+mod api;
+mod connection;
+use connection::{home, lms, loaded, query, Connection, Source};
 mod estimate;
 mod hub;
+mod i18n;
 mod remote;
 mod storage;
 mod ui;
@@ -8,58 +13,37 @@ use serde_json::Value;
 use std::{
     env, fs,
     io::{self, IsTerminal},
-    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     process::Command,
 };
 use ui::Screen;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
-fn home() -> PathBuf {
-    PathBuf::from(env::var_os("HOME").expect("HOME が必要です")).join(".lmstudio")
-}
-
-fn lms() -> Command {
-    let default = home().join("bin/lms");
-    if default.is_file() {
-        Command::new(default)
-    } else {
-        Command::new("lms")
-    }
-}
-
 fn clean(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars()
+        .filter(|c| !c.is_control() && !matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}'))
+        .collect()
 }
-
 fn field<'a>(v: &'a Value, key: &str) -> &'a str {
     v[key].as_str().unwrap_or_default()
 }
-
-fn query(args: &[&str]) -> Result<Vec<Value>> {
-    let out = lms().args(args).arg("--json").output()?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr)
-            .trim()
-            .to_owned()
-            .into());
-    }
-    Ok(serde_json::from_slice(&out.stdout)?)
+fn number(v: &Value) -> String {
+    v.as_u64()
+        .map(|n| n.to_string())
+        .unwrap_or_else(|| "—".into())
 }
-
-fn loaded() -> Result<Vec<Value>> {
-    Ok(query(&["ps"])?
-        .into_iter()
-        .filter(|m| m["type"] == "llm" && m["deviceIdentifier"].is_null())
-        .collect())
+fn size(v: &Value) -> String {
+    v.as_u64()
+        .map(|n| format!("{:.1} GB", n as f64 / 1e9))
+        .unwrap_or_else(|| "—".into())
 }
 
 fn cache() -> Result<Vec<Value>> {
     let raw: Value =
-        serde_json::from_slice(&fs::read(home().join(".internal/model-index-cache.json"))?)?;
+        serde_json::from_slice(&fs::read(home()?.join(".internal/model-index-cache.json"))?)?;
     Ok(raw["models"]
         .as_array()
-        .ok_or("モデル索引を読めません")?
+        .ok_or(tr!(index))?
         .iter()
         .filter(|m| m["domain"] == "llm" && m["sourceDirectoryType"] == "user")
         .cloned()
@@ -79,29 +63,40 @@ fn cached_list() -> Result<Vec<Value>> {
 }
 
 fn same(a: &Value, b: &Value) -> bool {
-    ["path", "indexedModelIdentifier", "modelKey"]
-        .iter()
-        .any(|k| !field(a, k).is_empty() && field(a, k) == field(b, k))
+    // A shared short model key can refer to different variants. When both
+    // records have a concrete identity it takes precedence over the key.
+    for k in ["indexedModelIdentifier", "path", "modelKey"] {
+        let (x, y) = (field(a, k), field(b, k));
+        if !x.is_empty() && !y.is_empty() {
+            return x == y;
+        }
+    }
+    false
 }
-
 struct Catalog {
     models: Vec<Value>,
     active: Vec<Value>,
-    offline: bool,
+    source: Source,
 }
-
 impl Catalog {
-    fn read() -> Result<Self> {
-        let data = query(&["ls", "--llm"]).and_then(|list| Ok((list, loaded()?)));
-        let (mut models, active, offline) = match data {
-            Ok((items, live)) => (items, live, false),
+    fn local() -> Result<Self> {
+        let list = query(&["ls", "--llm"]).or_else(|_| query(&["ls"]));
+        let (models, active, source) = match list {
+            Ok(models) => match loaded() {
+                Ok(active) => (models, active, Source::Local),
+                Err(_) => (models, vec![], Source::NoStatus),
+            },
             Err(e) => {
+                let models = cached_list().map_err(|_| tr!(offline, clean(&e.to_string())))?;
                 if !io::stdout().is_terminal() {
-                    eprintln!("LM Studio 接続不可: {}", clean(&e.to_string()));
+                    eprintln!("{}", tr!(offline, clean(&e.to_string())))
                 }
-                (cached_list()?, vec![], true)
+                (models, vec![], Source::Cache)
             }
         };
+        Ok(Self::new(models, active, source))
+    }
+    fn new(mut models: Vec<Value>, active: Vec<Value>, source: Source) -> Self {
         models.retain(|m| !field(m, "modelKey").is_empty() && m["deviceIdentifier"].is_null());
         for m in &active {
             if !models.iter().any(|x| same(x, m)) {
@@ -114,11 +109,14 @@ impl Catalog {
                 field(m, "modelKey").to_lowercase(),
             )
         });
-        Ok(Self {
+        Self {
             models,
             active,
-            offline,
-        })
+            source,
+        }
+    }
+    fn unknown(&self, m: &Value) -> bool {
+        self.source.unknown() || m["stateUnknown"] == true
     }
     fn instances(&self, m: &Value) -> Vec<Value> {
         self.active.iter().filter(|x| same(m, x)).cloned().collect()
@@ -127,7 +125,7 @@ impl Catalog {
 
 fn choose(t: &mut Screen, items: &[Value], title: &str) -> Result<Value> {
     if items.is_empty() {
-        return Err("ロード済みのモデルがありません".into());
+        return Err(tr!(no_active).into());
     }
     if items.len() == 1 {
         return Ok(items[0].clone());
@@ -140,39 +138,36 @@ fn choose(t: &mut Screen, items: &[Value], title: &str) -> Result<Value> {
                 "{}   {}   {}",
                 i + 1,
                 clean(field(m, "identifier")),
-                clean(field(m, "status"))
+                i18n::status(m)
             )
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let n = ui::input(t, title, &list)?.parse::<usize>()?;
+    let n = ui::input(t, title, &list)?
+        .parse::<usize>()
+        .map_err(|_| tr!(invalid_number))?;
     Ok(items
         .get(n.wrapping_sub(1))
-        .ok_or("番号が範囲外です")?
+        .ok_or(tr!(number_range))?
         .clone())
 }
 fn execute(cmd: &mut Command) -> Result<()> {
     let (ok, msg) = estimate::capture(cmd)?;
     if !ok {
-        return Err(format!("処理失敗  {msg}").into());
+        return Err(tr!(failure, msg = msg).into());
     }
     Ok(())
 }
 fn safe_arg(s: &str) -> Result<&str> {
     if s.is_empty() || s.starts_with('-') || clean(s) != s {
-        return Err("不正なモデル指定です".into());
+        return Err(tr!(invalid).into());
     }
     Ok(s)
 }
 
 fn idle(m: &Value) -> Result<()> {
     if m["status"] != "idle" || m["queued"].as_u64() != Some(0) {
-        return Err(format!(
-            "{}  {}\n通常解放を中止しました。w 接続元確認 / F 強制解放",
-            clean(field(m, "identifier")),
-            activity::state(m)
-        )
-        .into());
+        return Err(tr!(blocked, clean(field(m, "identifier")), activity::state(m)).into());
     }
     Ok(())
 }
@@ -180,7 +175,7 @@ fn idle(m: &Value) -> Result<()> {
 fn current_instance(m: &Value) -> Result<Value> {
     let id = safe_arg(field(m, "identifier"))?;
     let mut live = loaded()?.into_iter().filter(|x| x["identifier"] == id);
-    let current = live.next().ok_or("解放対象はすでにありません")?;
+    let current = live.next().ok_or(tr!(gone))?;
     if live.next().is_some()
         || !same(&current, m)
         || [
@@ -193,7 +188,7 @@ fn current_instance(m: &Value) -> Result<Value> {
         .iter()
         .any(|k| current[*k] != m[*k])
     {
-        return Err("対象または設定が変わりました。再確認してください".into());
+        return Err(tr!(changed).into());
     }
     Ok(current)
 }
@@ -204,20 +199,24 @@ fn unload(m: &Value, force: bool) -> Result<()> {
     if !force {
         idle(&current)?;
     }
-    execute(lms().args(["unload", id]))?;
+    execute(lms()?.args(["unload", id]))?;
     if loaded()?.iter().any(|x| x["identifier"] == id) {
-        return Err("解放を確認できません".into());
+        return Err(tr!(unload_failed).into());
     }
     Ok(())
 }
 
 fn default_context(m: &Value, max: u64) -> u64 {
     let rel = Path::new(field(m, "path"));
-    if rel
-        .components()
-        .all(|c| matches!(c, std::path::Component::Normal(_)))
+    if !rel.as_os_str().is_empty()
+        && rel
+            .components()
+            .all(|c| matches!(c, std::path::Component::Normal(_)))
     {
-        let p = home()
+        let Ok(dir) = home() else {
+            return max.min(4096);
+        };
+        let p = dir
             .join(".internal/user-concrete-model-default-config")
             .join(format!("{}.json", rel.display()));
         if let Some(n) = fs::read(p)
@@ -235,10 +234,10 @@ fn default_context(m: &Value, max: u64) -> u64 {
             return n;
         }
     }
-    max.min(262144)
+    max.min(4096)
 }
 fn load_cmd(m: &Value, ctx: u64, parallel: u64, id: &str) -> Result<Command> {
-    let mut cmd = lms();
+    let mut cmd = lms()?;
     cmd.args([
         "load",
         safe_arg(field(m, "modelKey"))?,
@@ -254,14 +253,14 @@ fn load_cmd(m: &Value, ctx: u64, parallel: u64, id: &str) -> Result<Command> {
 }
 
 fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Result<()> {
-    ui::busy(t, "稼働状態を確認中", field(m, "modelKey"))?;
+    ui::busy(t, tr!(checking), field(m, "modelKey"))?;
     let running = loaded()?;
     let current = if let Some(x) = old {
         Some(
             running
                 .iter()
                 .find(|p| p["identifier"] == x["identifier"] && same(p, x))
-                .ok_or("稼働状態が変わりました。もう一度選択してください")?,
+                .ok_or(tr!(reselect))?,
         )
     } else {
         None
@@ -271,14 +270,15 @@ fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Resul
     let max = m["maxContextLength"]
         .as_u64()
         .filter(|n| *n > 0)
-        .unwrap_or(262144);
+        .unwrap_or(u32::MAX as u64)
+        .min(u32::MAX as u64);
     let mut draft = None;
     let mut previous = None;
     let (ctx, parallel, ambiguous) = loop {
         let Some((ctx, parallel)) = ui::settings(t, m, prior, max, estimate, draft)? else {
             return Ok(());
         };
-        ui::busy(t, "メモリを見積もり中", field(m, "modelKey"))?;
+        ui::busy(t, tr!(estimating), field(m, "modelKey"))?;
         let candidate = estimate::Estimate::get(m, ctx, parallel)?;
         if let Some(p) = old {
             if previous.is_none() {
@@ -307,7 +307,7 @@ fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Resul
     if ambiguous {
         let check = estimate::Estimate::get(m, ctx, parallel)?;
         if !check.success || !check.ambiguous {
-            return Err("モデル選択が変わりました。再確認してください".into());
+            return Err(tr!(selection).into());
         }
         cmd.arg("--yes");
     }
@@ -319,10 +319,10 @@ fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Resul
     }
     if let Some(p) = old {
         idle(&current_instance(p)?)?;
-        ui::busy(t, "旧モデルを解放中", field(p, "identifier"))?;
+        ui::busy(t, tr!(unloading_old), field(p, "identifier"))?;
         unload(p, false)?;
     }
-    ui::busy(t, "ロード中", field(m, "modelKey"))?;
+    ui::busy(t, tr!(loading), field(m, "modelKey"))?;
     if let Err(e) = execute(&mut cmd) {
         if let Some(p) = old {
             let live = loaded()?;
@@ -330,12 +330,10 @@ fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Resul
                 .iter()
                 .any(|x| same(x, p) || same(x, m) || x["identifier"] == p["identifier"])
             {
-                ui::busy(t, "ロード失敗 · 元の設定を復旧中", field(p, "identifier"))?;
+                ui::busy(t, tr!(restoring), field(p, "identifier"))?;
                 let mut restore = load_cmd(
                     p,
-                    p["contextLength"]
-                        .as_u64()
-                        .ok_or("元の設定を取得できません")?,
+                    p["contextLength"].as_u64().ok_or(tr!(previous))?,
                     p["parallel"].as_u64().unwrap_or(1),
                     field(p, "identifier"),
                 )?;
@@ -352,7 +350,7 @@ fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Resul
                     restore.arg("--yes");
                 }
                 execute(&mut restore)?;
-                return Err(format!("{e}\n元のモデルを再ロードしました").into());
+                return Err(tr!(restored, e = e).into());
             }
         }
         return Err(e);
@@ -363,17 +361,23 @@ fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Resul
             && x["parallel"] == parallel
             && (id.is_empty() || x["identifier"] == id)
     }) {
-        return Err("指定値との一致を確認できません。再読込して状態を確認してください".into());
+        return Err(tr!(verify_load).into());
     }
     ui::notice(
         t,
-        "ロード確認済み",
-        &format!("{}    {ctx} tokens    ×{parallel}", field(m, "modelKey")),
+        tr!(loaded_ok),
+        &format!(
+            "{}    {} {ctx}    ×{parallel}",
+            field(m, "modelKey"),
+            tr!(length)
+        ),
     )
 }
 
 // Only trash directories whose complete contents match the local model index.
+#[cfg(unix)]
 fn removal_plan(m: &Value) -> Result<Vec<PathBuf>> {
+    use std::os::unix::fs::MetadataExt;
     let entries = cache()?;
     let item = entries
         .iter()
@@ -382,15 +386,21 @@ fn removal_plan(m: &Value) -> Result<Vec<PathBuf>> {
             !path.is_empty()
                 && (path == field(m, "path") || path == field(m, "indexedModelIdentifier"))
         })
-        .ok_or("索引のファイルと照合できません。LM StudioのLibraryで確認してください")?;
-    let root = home().join("models").canonicalize()?;
+        .ok_or(tr!(index_mismatch))?;
+    let root = home()?.join("models").canonicalize()?;
+    if let Some(custom) = env::var_os("LMSDECK_MODELS_DIR") {
+        let path = PathBuf::from(custom);
+        if !path.is_absolute() || path.canonicalize()? != root {
+            return Err(tr!(standard_only).into());
+        }
+    }
     let dir = PathBuf::from(field(item, "containingDirAbsolutePath"));
     if dir.canonicalize()? != dir || dir.parent().and_then(Path::parent) != Some(root.as_path()) {
-        return Err("標準のモデル保存先以外は対象外です".into());
+        return Err(tr!(standard_only).into());
     }
-    let files = item["selfFiles"].as_array().ok_or("構成ファイル不明")?;
+    let files = item["selfFiles"].as_array().ok_or(tr!(manifest))?;
     if files.is_empty() {
-        return Err("空のモデルです".into());
+        return Err(tr!(empty).into());
     }
     let mut expected = Vec::new();
     let mut links = 1;
@@ -398,11 +408,11 @@ fn removal_plan(m: &Value) -> Result<Vec<PathBuf>> {
         let path = PathBuf::from(field(file, "absPath"));
         let meta = path.symlink_metadata()?;
         if path.parent() != Some(&dir) || !meta.is_file() || file["sizeBytes"] != meta.len() {
-            return Err("ファイル構成が変わっています".into());
+            return Err(tr!(files_modified).into());
         }
         links = links.max(meta.nlink());
         expected.push((
-            path.file_name().ok_or("ファイル名不明")?.to_owned(),
+            path.file_name().ok_or(tr!(filename))?.to_owned(),
             meta.dev(),
             meta.ino(),
         ));
@@ -429,12 +439,13 @@ fn removal_plan(m: &Value) -> Result<Vec<PathBuf>> {
         }
     }
     if !plan.contains(&dir) || plan.len() as u64 != links {
-        return Err("共有ファイル・別の量子化版・追加ファイルがあるため保護しました。Libraryで確認してください".into());
+        return Err(tr!(protected).into());
     }
     plan.sort();
     Ok(plan)
 }
 
+#[cfg(unix)]
 fn trash(t: &mut Screen, m: &Value) -> Result<()> {
     let plan = removal_plan(m)?;
     let list = plan
@@ -442,21 +453,16 @@ fn trash(t: &mut Screen, m: &Value) -> Result<()> {
         .map(|x| clean(&x.to_string_lossy()))
         .collect::<Vec<_>>()
         .join("\n");
-    if ui::input(
-        t,
-        "ゴミ箱へ移動",
-        &format!("{list}\n上記すべてを移動するには trash と入力"),
-    )? != "trash"
-    {
+    if ui::input(t, tr!(trash), &tr!(trash_confirm, list = list))? != "trash" {
         return Ok(());
     }
     if plan != removal_plan(m)? {
-        return Err("ファイル構成が変わりました".into());
+        return Err(tr!(files_changed).into());
     }
     for x in loaded()? {
-        let path = home().join("models").join(field(&x, "path"));
+        let path = home()?.join("models").join(field(&x, "path"));
         if same(&x, m) || plan.iter().any(|dir| path.starts_with(dir)) {
-            return Err("ロード中です。先にアンロードしてください".into());
+            return Err(tr!(loaded_block).into());
         }
     }
     if cfg!(target_os = "macos") {
@@ -465,25 +471,15 @@ fn trash(t: &mut Screen, m: &Value) -> Result<()> {
         execute(Command::new("/usr/bin/gio").arg("trash").args(&plan))?;
     }
     if plan.iter().any(|p| p.exists()) {
-        return Err("一部のフォルダが残っています".into());
+        return Err(tr!(folders_left).into());
     }
-    ui::notice(t, "ゴミ箱への移動を確認しました", &list)?;
+    ui::notice(t, tr!(trashed), &list)?;
     Ok(())
 }
 
-const HELP: &str = "lmsdeck   LM Studio · SSH TUI
-lmsdeck --ssh [user@]host [--list | --who | --disk | --version]
-lmsdeck --list   一覧のみ   --who  接続元     --disk   ディスク容量
-↑↓ / j k   選択     / 絞り込み（空欄で解除）
-Enter  追加ロード / 再設定    s  切り替え（1件を解放）
-p  並列数・長さを再設定     e  メモリ見積もり
-u  解放    F 強制解放   w 待ち・接続元\ni  インストール    d  ゴミ箱へ
-n 新着GGUF   U 更新確認   D ディスク
-r  再読込    ?  ヘルプ    q  終了    Ctrl+Z  一時停止 → fg  再開";
-
 fn row(c: &Catalog, m: &Value, width: usize) -> String {
     let active = c.instances(m);
-    let state = if c.offline {
+    let state = if c.unknown(m) {
         "?".into()
     } else if active.is_empty() {
         "-".into()
@@ -493,43 +489,46 @@ fn row(c: &Catalog, m: &Value, width: usize) -> String {
             .map(|x| {
                 format!(
                     "{}x {} {}",
-                    x["parallel"],
-                    x["contextLength"],
-                    clean(field(x, "status"))
+                    number(&x["parallel"]),
+                    number(&x["contextLength"]),
+                    if c.source.api() {
+                        tr!(loaded, 1)
+                    } else {
+                        i18n::status(x)
+                    }
                 )
             })
             .collect::<Vec<_>>()
             .join(",")
     };
-    let gb = m["sizeBytes"].as_f64().unwrap_or_default() / 1e9;
+    let gb = size(&m["sizeBytes"]);
     let name = clean(field(m, "modelKey"));
     let quant = clean(field(&m["quantization"], "name"));
-    let tail = format!("  {quant:>6} {gb:5.1}G  {state}");
-    let n = width.saturating_sub(tail.len() + 4).max(10);
-    let label = if name.chars().count() > n {
-        format!(
-            "{}~{}",
-            name.chars().take(n - 7).collect::<String>(),
-            name.chars()
-                .skip(name.chars().count() - 6)
-                .collect::<String>()
-        )
-    } else {
-        name
-    };
-    format!("{label:n$}{tail}")
+    let tail = format!("  {quant:>6} {gb:>9}  {state}");
+    let n = width.saturating_sub(ui::cells(&tail) + 4).max(10);
+    let padding = n.saturating_sub(ui::cells(&name));
+    format!("{name}{}{tail}", " ".repeat(padding))
 }
 
-fn action(t: &mut Screen, b: u8, c: &Catalog, selected: Option<&Value>) -> Result<()> {
+fn action(
+    connection: &Connection,
+    t: &mut Screen,
+    b: u8,
+    c: &Catalog,
+    selected: Option<&Value>,
+) -> Result<()> {
+    if let Connection::Api(client) = connection {
+        return client.action(t, b, c, selected);
+    }
     if b == b'D' {
-        return ui::notice(t, "ディスク容量", &storage::report(selected));
+        return ui::notice(t, tr!(disk_space), &storage::report(selected));
     }
     if b == b'w' {
-        ui::busy(t, "待ち・接続元", "確認中")?;
-        return ui::notice(t, "待ち・接続元", &activity::report()?);
+        ui::busy(t, tr!(activity), tr!(checking_now))?;
+        return ui::notice(t, tr!(activity), &activity::report()?);
     }
-    if c.offline {
-        return Err("キャッシュ表示中です。LM Studio を起動して r で再接続してください".into());
+    if c.source != Source::Local {
+        return Err(c.source.note().into());
     }
     if b == b'n' {
         return hub::discover(t);
@@ -537,95 +536,145 @@ fn action(t: &mut Screen, b: u8, c: &Catalog, selected: Option<&Value>) -> Resul
     if b == b'i' {
         return ui::install(t);
     }
-    let m = selected.ok_or("モデルがありません")?;
+    let m = selected.ok_or(tr!(no_models))?;
 
     let instances = c.instances(m);
     match b {
         b'U' => hub::update(t, m),
         b'e' if instances.len() > 1 => {
-            let x = choose(t, &instances, "比較する番号")?;
+            let x = choose(t, &instances, tr!(compare_number))?;
             load(t, m, Some(&x), true)
         }
         b'e' => load(t, m, instances.first(), true),
-        b's' if !instances.is_empty() => Err("すでにロード済みです。p で設定を変更できます".into()),
+        b's' if !instances.is_empty() => Err(tr!(already_loaded).into()),
         b's' if !c.active.is_empty() => {
-            let x = choose(t, &c.active, "解放する番号")?;
+            let x = choose(t, &c.active, tr!(unload_number))?;
             load(t, m, Some(&x), false)
         }
         b's' | 10 | 13 if instances.is_empty() => load(t, m, None, false),
         b'p' | 10 | 13 => {
-            let x = choose(t, &instances, "変更する番号")?;
+            let x = choose(t, &instances, tr!(edit_number))?;
             load(t, m, Some(&x), false)
         }
         b'u' | b'F' => {
-            let picked = choose(t, &instances, "解放する番号")?;
+            let picked = choose(t, &instances, tr!(unload_number))?;
             let x = current_instance(&picked)?;
             let id = clean(safe_arg(field(&x, "identifier"))?);
             let force = b == b'F';
             let yes = if force {
-                let msg=format!("対象  {id}   ×{}   {} ctx\n{}\n生成と待機中の要求が中断される可能性があります。\nこの1件を強制解放するには force と入力",x["parallel"],x["contextLength"],activity::state(&x));
-                ui::input(t, "強制アンロード", &msg)? == "force"
+                let msg = tr!(
+                    force_confirm,
+                    x["parallel"],
+                    x["contextLength"],
+                    activity::state(&x),
+                    id = id
+                );
+                ui::input(t, tr!(force), &msg)? == "force"
             } else {
                 idle(&x)?;
-                ui::confirm(t, &format!("{id} を解放しますか？"))?
+                ui::confirm(t, &tr!(unload_confirm, id = id))?
             };
             if yes {
-                ui::busy(t, "解放中", &id)?;
+                ui::busy(t, tr!(unloading), &id)?;
                 unload(&x, force)?;
-                ui::notice(t, "解放済み", &id)?
+                ui::notice(t, tr!(unloaded), &id)?
             }
             Ok(())
         }
+        #[cfg(not(unix))]
+        b'd' => Err(tr!(unavailable).into()),
+        #[cfg(unix)]
         b'd' if instances.is_empty() => trash(t, m),
-        b'd' => Err("先にアンロードしてください".into()),
+        #[cfg(unix)]
+        b'd' => Err(tr!(unload_first).into()),
         _ => Ok(()),
     }
 }
 
 fn run() -> Result<()> {
-    let mut args = env::args().skip(1);
-    let arg = args.next();
-    if arg.as_deref() == Some("--ssh") {
-        return remote::run(&args.collect::<Vec<_>>());
+    let mut args = i18n::parse(env::args().skip(1))?.into_iter().peekable();
+    let (mut url, mut local, mut command) = (None, false, None);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--ssh" if !local && url.is_none() && command.is_none() => {
+                return remote::run(&args.collect::<Vec<_>>())
+            }
+            "--api" if !local && url.is_none() => {
+                let value = args
+                    .next_if(|s| !s.starts_with('-'))
+                    .or(Connection::configured_url()?)
+                    .unwrap_or_else(|| api::LOOPBACK.into());
+                url = Some(value);
+            }
+            s if s.starts_with("--api=") && !local && url.is_none() => {
+                url = Some(s[6..].to_owned())
+            }
+            "--local" if !local && url.is_none() => local = true,
+            "--version" | "-V" | "--help" | "-h" | "--disk" | "--doctor" | "--who" | "--list"
+            | "-l"
+                if command.is_none() =>
+            {
+                command = Some(arg)
+            }
+            _ => return Err(i18n::help().into()),
+        }
     }
-    if args.next().is_some() {
-        return Err(HELP.into());
-    }
-    match arg.as_deref() {
-        Some("--disk") => {
-            println!("{}", storage::report(None));
-            return Ok(());
-        }
-        Some("--version" | "-V") => {
-            println!("lmsdeck {}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        Some("--who") => {
-            println!("{}", activity::report()?);
-            return Ok(());
-        }
-        Some("--list" | "-l") => {
-            let c = Catalog::read()?;
-            println!(
-                "{}  MODEL / QUANT / DISK / PARALLEL × CTX / STATUS",
-                if c.offline { "CACHE (?)" } else { "LIVE" }
-            );
-            for m in &c.models {
-                println!("{}", row(&c, m, 100))
+    match command.as_deref() {
+        Some("-h" | "--help") => {
+            if let Some(url) = url.as_deref() {
+                let api = api::Client::new(url, None)?;
+                let source = Source::Api(
+                    api.kind().unwrap_or(api::Kind::Native),
+                    api.address().into(),
+                );
+                println!("{}", i18n::guide(&source));
+            } else {
+                println!("{}", i18n::help());
             }
             return Ok(());
         }
-        Some("-h" | "--help") => {
-            println!("{HELP}");
+        Some("-V" | "--version") => {
+            println!("lmsdeck {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Some(_) => return Err(HELP.into()),
         None if !io::stdin().is_terminal() || !io::stdout().is_terminal() => {
-            return Err(HELP.into())
+            return Err(i18n::help().into())
         }
         _ => (),
     }
-    ui::dashboard()
+    let connection =
+        Connection::select(url.as_deref(), local, command.as_deref() == Some("--disk"))?;
+    match command.as_deref() {
+        Some("--disk") => {
+            if !matches!(connection, Connection::Local) {
+                return Err(tr!(host_only).into());
+            }
+            println!("{}", storage::report(None))
+        }
+        Some("--doctor") => return connection.doctor(),
+        Some("--who") => println!("{}", connection.report()?),
+        Some("--list" | "-l") => {
+            let c = connection.catalog()?;
+            println!(
+                "{}  {} / {} / {} / {} × {} / {}",
+                c.source.label(),
+                tr!(model),
+                tr!(quant),
+                tr!(disk),
+                tr!(parallel_short),
+                tr!(length),
+                tr!(status)
+            );
+            if c.source != Source::Local {
+                println!("{}", c.source.note())
+            }
+            for m in &c.models {
+                println!("{}", row(&c, m, 100))
+            }
+        }
+        _ => return ui::dashboard(&connection),
+    }
+    Ok(())
 }
 fn main() {
     if let Err(e) = run() {
