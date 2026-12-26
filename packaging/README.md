@@ -19,6 +19,8 @@ cargo package --locked
 
 The build creates four standalone archives, two Debian packages, one npm/Bun archive, a Homebrew formula and SHA256SUMS under `dist/release`. The Linux executables use musl. The npm launcher selects a bundled binary without downloading code during installation. The workflow builds and tests artifacts without publishing them.
 
+Each binary archive includes `THIRD-PARTY-NOTICES.txt` from the target-specific Cargo dependency graph. The Debian copyright file includes the same notices. Packaging stops for manual review if a dependency lacks a recognizable license file. Keep the Cargo package cache available when assembling the binaries.
+
 ## Windows
 
 The Windows jobs build and test a native executable on each architecture using stable MSVC Rust. Build from a directory outside your user profile and set `CARGO_HOME` to a separate build directory outside that profile. Native dependencies may embed their source paths in diagnostics. The workflow uses the runner's temporary directory.

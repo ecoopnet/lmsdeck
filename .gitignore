@@ -3,3 +3,4 @@
 .DS_Store
 *.tgz
 original/
+__pycache__/

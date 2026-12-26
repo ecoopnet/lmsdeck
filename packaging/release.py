@@ -1,6 +1,7 @@
 """Assemble four native binaries locally. No registry or publication calls."""
 import argparse, hashlib, io, json, re, shutil, struct, subprocess, tarfile
 from pathlib import Path
+import notices
 
 root=Path(__file__).resolve().parent.parent
 targets={
@@ -29,7 +30,7 @@ def archive(files, directories=()):
             tar.addfile(entry,io.BytesIO(data))
     return buf.getvalue()
 
-def deb(binary,arch,owner):
+def deb(binary,arch,owner,copyright_text):
     control=f"""Package: lmsdeck
 Version: {debian_version}
 Architecture: {arch}
@@ -43,7 +44,7 @@ Description: Interactive LM Studio model manager
 """
     data = archive({
         './usr/bin/lmsdeck': (binary, 0o755),
-        './usr/share/doc/lmsdeck/copyright': ((root/'LICENSE').read_bytes(), 0o644),
+        './usr/share/doc/lmsdeck/copyright': (copyright_text, 0o644),
     }, directories=('./', './usr/', './usr/bin/', './usr/share/',
                     './usr/share/doc/', './usr/share/doc/lmsdeck/'))
     out=bytearray(b'!<arch>\n')
@@ -70,6 +71,8 @@ def assemble(owner):
     package=out/'npm'
     package.mkdir(exist_ok=True)
     docs={name:((root/name).read_bytes(),0o644) for name in ('LICENSE','README.md','README.ja.md')}
+    licenses = notices.collect(targets.values())
+    docs[notices.FILENAME] = (licenses, 0o644)
     for name,(data,_) in docs.items(): (package/name).write_bytes(data)
     files=[]
     for platform,target in targets.items():
@@ -85,14 +88,16 @@ def assemble(owner):
         if platform.startswith('linux'):
             arch='arm64' if platform.endswith('arm64') else 'amd64'
             files.append(out/f'lmsdeck_{debian_version}_{arch}.deb')
-            files[-1].write_bytes(deb(binary,arch,owner))
+            files[-1].write_bytes(deb(binary,arch,owner,docs['LICENSE'][0]+b'\n'+licenses))
     shutil.copyfile(root/'packaging/launcher',package/'lmsdeck')
     (package/'lmsdeck').chmod(0o755)
-    manifest=dict(name='lmsdeck',version=version,description='Terminal model manager for LM Studio, locally or over SSH and HTTP',license='MIT',repository='github:'+owner+'/lmsdeck',os=['darwin','linux'],cpu=['arm64','x64'],bin={'lmsdeck':'lmsdeck'},files=['bin','lmsdeck','README.ja.md'])
+    manifest=dict(name='lmsdeck',version=version,description='Terminal model manager for LM Studio, locally or over SSH and HTTP',license='MIT',repository='github:'+owner+'/lmsdeck',os=['darwin','linux'],cpu=['arm64','x64'],bin={'lmsdeck':'lmsdeck'},files=['bin','lmsdeck','README.ja.md',notices.FILENAME])
     (package/'package.json').write_text(json.dumps(manifest,indent=2)+'\n')
     subprocess.run(['npm','pack','--silent','--ignore-scripts','--pack-destination',str(out)],cwd=package,check=True)
     files.append(out/f'lmsdeck-{version}.tgz')
     with tarfile.open(files[-1]) as tar:
+        if tar.extractfile('package/'+notices.FILENAME).read() != licenses:
+            raise ValueError("Incomplete dependency notices in npm archive")
         for filename in ['lmsdeck']+['bin/'+k+'/lmsdeck' for k in targets]:
             if not tar.getmember('package/'+filename).mode&0o111:raise ValueError(filename)
     formula=out/'lmsdeck.rb'

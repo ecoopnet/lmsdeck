@@ -25,10 +25,12 @@ puts <<~'FORMULA'.lines.map { |l| l.strip.empty? ? l : "  #{l}" }
 
   def install
     bin.install "lmsdeck"
+    doc.install "THIRD-PARTY-NOTICES.txt"
   end
 
   test do
     assert_match version.to_s, shell_output("#{bin}/lmsdeck --version")
+    assert_path_exists doc/"THIRD-PARTY-NOTICES.txt"
   end
 FORMULA
 puts 'end'
