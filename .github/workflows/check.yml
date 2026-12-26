@@ -1,0 +1,54 @@
+name: Build and test
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  native:
+    strategy:
+      matrix:
+        runner: [macos-15, ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: cargo fmt --check
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo build --locked --release
+      - run: python3 smoke.py && python3 hub_smoke.py
+      - run: cargo package --locked
+  packages:
+    needs: native
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup target add aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+      - run: packaging/build.sh "$GITHUB_REPOSITORY_OWNER"
+      - run: |
+          npm install --offline --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/trial" dist/release/*.tgz
+          "$RUNNER_TEMP/trial/node_modules/.bin/lmsdeck" --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: lmsdeck-packages
+          path: |
+            dist/release/*.tar.gz
+            dist/release/*.deb
+            dist/release/*.tgz
+            dist/release/*.rb
+            dist/release/SHA256SUMS
+  debian:
+    needs: packages
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: lmsdeck-packages
+      - run: |
+          sha256sum -c SHA256SUMS
+          for pkg in *.deb; do dpkg-deb --info "$pkg"; done
+          sudo apt-get install -y ./*_amd64.deb
+          lmsdeck --version
+          lmsdeck --disk

@@ -1,0 +1,11 @@
+#!/bin/sh
+# Resolve npm/Bun's bin symlink and replace the launcher, preserving job control.
+set -eu
+src=$0
+while [ -L "$src" ]; do
+  link=$(readlink "$src")
+  case "$link" in /*) src=$link;; *) src=$(dirname "$src")/$link;; esac
+done
+case $(uname -s) in Darwin) os=darwin;; Linux) os=linux;; *) echo "Requires macOS or Linux" >&2; exit 1;; esac
+case $(uname -m) in arm64|aarch64) arch=arm64;; x86_64|amd64) arch=x64;; *) echo "Requires ARM64 or x86_64" >&2; exit 1;; esac
+exec "$(dirname "$src")/bin/$os-$arch/lmsdeck" "$@"
