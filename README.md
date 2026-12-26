@@ -175,6 +175,7 @@ cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
+LMSDECK_TEST_ALL_SIZES=1 cargo test --release --locked ui::tests
 python3 api_smoke.py
 python3 portable_smoke.py
 python3 language_smoke.py
@@ -184,6 +185,6 @@ python3 hub_smoke.py
 
 The commands above use a POSIX shell. The API smoke test also runs on Windows. macOS and Linux use OpenSSL for the private-CA test. No test needs a real model.
 
-The build checks every catalog in `locales/` against English for missing or extra keys, blank messages and mismatched placeholders. Tests measure terminal cells, exercise narrow and wide layouts and check that wrapped messages retain their text. The terminal tests use temporary homes and simulated services.
+The build checks every catalog in `locales/` against English for missing or extra keys, blank messages and mismatched placeholders. Tests measure terminal cells and check that wrapped messages retain their text. CI renders all ten languages across local and API views at every width from 32 to 160 columns, at 10, 14, 15, 19, 20 and 24 rows. The terminal tests use temporary homes and simulated services.
 
 lmsdeck is an independent project under the MIT license. It includes no model weights, credentials or accounts.

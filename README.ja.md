@@ -175,4 +175,6 @@ F は通常の待機チェックを省いて、指定 ID に lms unload を実�
 
 ## 開発とテスト
 
+CIでは、10言語でローカル、REST v1、REST v0、OpenAI互換の画面を描画します。横幅は32〜160列の各幅、高さは10・14・15・19・20・24行です。端末で同じ表示テストを実行するには `LMSDECK_TEST_ALL_SIZES=1 cargo test --release --locked ui::tests` を使います。
+
 `cargo test --locked` で翻訳の整合性、折り返し、画面幅ごとの表示を確認し、`cargo build --release --locked` でビルドします。APIに関する試験は `python3 api_smoke.py`、各種CLIの探索は `python3 portable_smoke.py` で実行できます。実モデルや本物のトークンは不要です。全手順は[開発ガイド](https://github.com/ecoopnet/lmsdeck#development)にあります。

@@ -410,7 +410,7 @@ impl View {
                 } else if a.height >= 15 {
                     5
                 } else {
-                    0
+                    1
                 }),
             ])
             .areas(body)
@@ -549,10 +549,32 @@ impl View {
     }
 }
 fn details(f: &mut Frame, a: Rect, c: &Catalog, m: &Value, wide: bool) {
-    if a.height < 2 {
+    let xs = c.instances(m);
+    let runtime = |x: &Value| {
+        let mut label = format!(
+            "×{}  {} ctx",
+            number(&x["parallel"]),
+            number(&x["contextLength"])
+        );
+        if !c.source.api() {
+            label.push_str("  ");
+            label.push_str(&activity::state(x));
+        }
+        label
+    };
+    let max = number(&m["maxContextLength"]);
+    let q = text(&m["quantization"], "name");
+    let metadata = format!("{q}  {}  {} {max}", disk(m), tr!(max_ctx));
+
+    // In a short split pane, reserve one unbordered line for the selection.
+    if a.height == 1 {
+        let summary = match xs.first() {
+            Some(x) => format!("{}  ·  {metadata}", runtime(x)),
+            None => metadata,
+        };
+        line(f, a, 0, fit(&summary, a.width as usize).fg(MINT));
         return;
     }
-    let xs = c.instances(m);
     let state = if c.unknown(m) {
         tr!(unknown_state).into()
     } else if xs.is_empty() {
@@ -564,17 +586,19 @@ fn details(f: &mut Frame, a: Rect, c: &Catalog, m: &Value, wide: bool) {
         &tr!(details, state = state),
         a.width.saturating_sub(4) as usize,
     );
-    let mut lines = vec![Line::from(text(m, "modelKey").bold().fg(MINT))];
+    let mut lines = Vec::new();
+    // Put active settings ahead of potentially multi-line names and metadata.
+    if let Some(x) = xs.first() {
+        lines.push(Line::from(
+            fit(&runtime(x), a.width.saturating_sub(2) as usize).fg(MINT),
+        ));
+    }
+    lines.push(Line::from(text(m, "modelKey").bold().fg(MINT)));
     if c.source.api() && wide && !field(m, "type").is_empty() {
         lines.push(Line::from(text(m, "type").fg(BLUE)))
     }
-    let max = m["maxContextLength"]
-        .as_u64()
-        .map(|v| v.to_string())
-        .unwrap_or_else(|| "—".into());
-    let format = text(m, "format");
-    let q = text(&m["quantization"], "name");
-    if wide {
+    if wide && a.height >= 14 {
+        let format = text(m, "format");
         lines.push(Line::from(text(m, "displayName").fg(DIM)));
         lines.push(Line::default());
         for (k, v) in [
@@ -587,27 +611,13 @@ fn details(f: &mut Frame, a: Rect, c: &Catalog, m: &Value, wide: bool) {
         }
         lines.push(Line::default());
     } else {
-        lines.push(Line::from(
-            format!("{q}  {}  {} {max}", disk(m), tr!(max_ctx)).fg(BLUE),
-        ))
+        lines.push(Line::from(metadata.fg(BLUE)))
     }
-    for x in xs {
-        lines.push(Line::from(
-            format!(
-                "×{}  {} ctx  {}",
-                number(&x["parallel"]),
-                number(&x["contextLength"]),
-                if c.source.api() {
-                    String::new()
-                } else {
-                    activity::state(&x)
-                }
-            )
-            .fg(MINT),
-        ));
-        lines.push(Line::from(
-            format!("ID  {}", text(&x, "identifier")).fg(DIM),
-        ));
+    for (index, x) in xs.iter().enumerate() {
+        if index > 0 {
+            lines.push(Line::from(runtime(x).fg(MINT)));
+        }
+        lines.push(Line::from(format!("ID  {}", text(x, "identifier")).fg(DIM)));
     }
     if wide && !c.source.api() {
         lines.push(Line::default());
@@ -1308,28 +1318,48 @@ mod tests {
             }
         }
     }
-    const SIZES: &[(u16, u16)] = &[
-        (32, 24),
-        (101, 19),
-        (80, 15),
-        (64, 10),
-        (102, 20),
-        (59, 15),
-        (120, 24),
-        (80, 24),
-        (48, 16),
-        (32, 10),
-        (24, 8),
-    ];
+    fn screen_sizes() -> Vec<(u16, u16)> {
+        let mut sizes = vec![
+            (80, 10),
+            (101, 14),
+            (102, 10),
+            (102, 15),
+            (160, 10),
+            (32, 24),
+            (101, 19),
+            (80, 15),
+            (64, 10),
+            (102, 20),
+            (59, 15),
+            (120, 24),
+            (80, 24),
+            (48, 16),
+            (32, 10),
+            (24, 8),
+        ];
+        if std::env::var("LMSDECK_TEST_ALL_SIZES").as_deref() == Ok("1") {
+            for width in 32..=160 {
+                sizes.extend([10, 14, 15, 19, 20, 24].map(|h| (width, h)));
+            }
+            sizes.sort_unstable();
+            sizes.dedup();
+        }
+        sizes
+    }
     #[test]
     fn api_bindings_and_layout() {
         let mut v = View::default();
         for &(language, _) in i18n::LANGUAGES {
             i18n::select(language).unwrap();
             for kind in [api::Kind::Native, api::Kind::Legacy, api::Kind::OpenAI] {
+                let id = "模型/large-α-test".repeat(6);
+                let active = match kind {
+                    api::Kind::OpenAI => vec![],
+                    _ => vec![json!({"modelKey":id,"identifier":"test","contextLength":131072})],
+                };
                 let c = Catalog::new(
-                    vec![json!({"modelKey":"模型/large-α-test","publisher":"例","type":"llm"})],
-                    vec![],
+                    vec![json!({"modelKey":id,"publisher":"例","type":"llm"})],
+                    active,
                     Source::Api(
                         kind,
                         "https://server.example:4443/long/reverse-proxy/prefix".into(),
@@ -1345,7 +1375,7 @@ mod tests {
                 );
                 v.stats = Stats::get(&c.source);
                 assert!(v.stats.ram.is_none() && v.stats.storage.is_none());
-                for &(w, h) in SIZES {
+                for (w, h) in screen_sizes() {
                     let mut t = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
                     let frame = t.draw(|f| v.draw(f, &c, &v.items(&c))).unwrap();
                     let screen = frame
@@ -1357,6 +1387,11 @@ mod tests {
                     if w >= 32 && h >= 10 {
                         assert!(screen.contains(kind.label()), "{language} {w}x{h} {screen}");
                         assert!(!screen.contains("null"));
+                        assert_eq!(
+                            screen.contains("131072"),
+                            kind != api::Kind::OpenAI,
+                            "{language} {w}x{h} {screen}"
+                        );
                     }
                 }
             }
@@ -1390,7 +1425,7 @@ mod tests {
         for &(code, _) in i18n::LANGUAGES {
             i18n::select(code).unwrap();
             v.query.clear();
-            for &(w, h) in SIZES {
+            for (w, h) in screen_sizes() {
                 let mut t = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
                 t.draw(|f| v.draw(f, &c, &v.items(&c))).unwrap();
                 let buf = t.backend().buffer();
@@ -1402,10 +1437,10 @@ mod tests {
                     .join("\n");
                 assert!(rows.contains("lmsdeck"));
                 if w >= 80 {
-                    assert!(rows.contains("131072"));
-                    assert!(rows.contains("119.2 GB"))
+                    assert!(rows.contains("119.2 GB"), "{code} {w}×{h}\n{rows}")
                 }
                 if w >= 32 {
+                    assert!(rows.contains("131072"), "{code} {w}×{h}\n{rows}");
                     let normalize = |s: &str| s.split_whitespace().collect::<String>();
                     for key in [
                         format!("? {}", tr!(help_short)),

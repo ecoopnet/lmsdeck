@@ -27,6 +27,11 @@ jobs:
       - run: cargo test --locked
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo build --locked --release
+      - name: Check every width from 32 to 160 columns
+        if: matrix.runner == 'ubuntu-24.04'
+        env:
+          LMSDECK_TEST_ALL_SIZES: '1'
+        run: cargo test --locked --release ui::tests
       - run: python3 api_smoke.py
       - run: python3 portable_smoke.py
       - run: python3 language_smoke.py && python3 smoke.py && python3 hub_smoke.py
