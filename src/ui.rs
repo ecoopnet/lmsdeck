@@ -1,4 +1,6 @@
 use super::*;
+#[cfg(unix)]
+pub(super) mod trash;
 use crossterm::{
     event::{self, Event, KeyCode as K, KeyEventKind, KeyModifiers},
     execute,
@@ -1318,7 +1320,7 @@ mod tests {
             }
         }
     }
-    fn screen_sizes() -> Vec<(u16, u16)> {
+    pub(super) fn screen_sizes() -> Vec<(u16, u16)> {
         let mut sizes = vec![
             (80, 10),
             (101, 14),

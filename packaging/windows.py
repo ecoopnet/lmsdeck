@@ -7,6 +7,7 @@ import struct
 import subprocess
 import zipfile
 import notices
+import readme
 
 root = Path(__file__).resolve().parent.parent
 version = re.search(r'^version = "([^"]+)"', (root / "Cargo.toml").read_text(), re.M)[1]
@@ -33,8 +34,10 @@ licenses = notices.collect([target])
 with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as archive:
     archive.write(exe, "lmsdeck.exe")
     archive.writestr(notices.FILENAME, licenses)
-    for filename in ("LICENSE", "README.md", "README.ja.md"):
-        archive.write(root / filename, filename)
+    archive.write(root / "LICENSE", "LICENSE")
+    repo = os.environ.get("GITHUB_REPOSITORY", "ecoopnet/lmsdeck")
+    for filename in ("README.md", "README.ja.md"):
+        archive.writestr(filename, readme.packaged(root, filename, repo, version))
 with zipfile.ZipFile(package) as archive:
     if (archive.testzip() is not None or archive.read("lmsdeck.exe") != data
             or archive.read(notices.FILENAME) != licenses):

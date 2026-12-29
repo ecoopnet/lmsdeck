@@ -448,14 +448,15 @@ fn removal_plan(m: &Value) -> Result<Vec<PathBuf>> {
 #[cfg(unix)]
 fn trash(t: &mut Screen, m: &Value) -> Result<()> {
     let plan = removal_plan(m)?;
-    let list = plan
+    let paths = plan
         .iter()
-        .map(|x| clean(&x.to_string_lossy()))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if ui::input(t, tr!(trash), &tr!(trash_confirm, list = list))? != "trash" {
+        .map(|p| p.to_str().filter(|s| clean(s) == *s).ok_or(tr!(protected)))
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    if !ui::trash::confirm(t, &paths)? {
         return Ok(());
     }
+    let list = paths.join("\n");
+    ui::busy(t, tr!(trash_moving), &list)?;
     if plan != removal_plan(m)? {
         return Err(tr!(files_changed).into());
     }
@@ -470,8 +471,10 @@ fn trash(t: &mut Screen, m: &Value) -> Result<()> {
     } else {
         execute(Command::new("/usr/bin/gio").arg("trash").args(&plan))?;
     }
-    if plan.iter().any(|p| p.exists()) {
-        return Err(tr!(folders_left).into());
+    for p in &plan {
+        if p.try_exists()? {
+            return Err(tr!(folders_left).into());
+        }
     }
     ui::notice(t, tr!(trashed), &list)?;
     Ok(())

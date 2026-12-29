@@ -10,6 +10,7 @@ pub fn code() -> &'static str {
 }
 fn resolve(s: &str) -> Option<usize> {
     let normalized = s
+        .trim()
         .split(['.', '@'])
         .next()?
         .to_ascii_lowercase()
@@ -33,7 +34,7 @@ pub(crate) fn select(s: &str) -> Result<()> {
         ["LC_ALL", "LC_MESSAGES", "LANG"]
             .iter()
             .filter_map(|key| env::var(key).ok())
-            .find(|v| !v.is_empty())
+            .find(|v| !v.trim().is_empty())
             .and_then(|v| resolve(&v))
             .unwrap_or(0)
     } else {
@@ -46,8 +47,8 @@ pub fn parse(args: impl Iterator<Item = String>) -> Result<Vec<String>> {
     let mut args = args.peekable();
     let mut choice = env::var("LMSDECK_LANG")
         .ok()
-        .filter(|s| !s.is_empty())
-        .unwrap_or("en".into());
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "auto".into());
     let mut rest = vec![];
     while let Some(arg) = args.next() {
         if arg == "--lang" {
@@ -173,7 +174,7 @@ pub fn guide(source: &Source) -> String {
         format!("--doctor  {}", tr!(doctor)),
         "--help / -h    --version / -V".into(),
         codes(),
-        "LMSDECK_LANG=en".into(),
+        "--lang  >  LMSDECK_LANG  >  LC_ALL  >  LC_MESSAGES  >  LANG  >  en".into(),
         tr!(language_help).into(),
         String::new(),
     ]);

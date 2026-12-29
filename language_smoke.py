@@ -24,7 +24,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (base / "lmsdeck").symlink_to(binary)
     for name, script in {
         "lms": "echo '[]'",
-        "ssh": 'test "$1" = -T && test "$3" = myhost || exit 1\nexec sh -c "$4"',
+        "ssh": 'test "$1" = -T && test "$3" = myhost || exit 1\nLC_ALL=C exec sh -c "$4"',
     }.items():
         path = base / name
         path.write_text("#!/bin/sh\n" + script + "\n")
@@ -33,7 +33,21 @@ with tempfile.TemporaryDirectory() as tmp:
     def output(*args, **overrides):
         return subprocess.check_output([binary, *args], env=dict(env, **overrides), encoding="utf-8")
 
-    assert languages["en"]["language_help"] in output("--help")
+    # Test the actual default, including a client and an SSH host with different locales.
+    assert languages["ja"]["language_help"] in output("--help")
+    assert languages["en"]["language_help"] in output("--help", LC_ALL="C.UTF-8", LANG="ja_JP.UTF-8")
+    assert languages["fr"]["language_help"] in output("--help", LC_ALL="", LC_MESSAGES="fr_FR.UTF-8", LANG="es_ES")
+    assert languages["de"]["language_help"] in output("--help", LC_ALL="de_DE", LC_MESSAGES="fr_FR", LANG="ja_JP")
+    assert languages["ja"]["language_help"] in output("--help", LMSDECK_LANG="auto")
+    assert languages["ja"]["language_help"] in output("--help", "--lang=auto", LMSDECK_LANG="de")
+    assert languages["en"]["language_help"] in output("--help", "--lang=en", LMSDECK_LANG="ja")
+    assert languages["en"]["language_help"] in output("--help", LC_ALL="", LC_MESSAGES="", LANG="fi_FI")
+    assert languages["en"]["language_help"] in output("--help", LC_ALL="", LC_MESSAGES="", LANG="")
+    assert languages["ja"]["quant"] in output("--ssh", "myhost", "--list")
+    for code, loc in {"en":"en_US", "ja":"ja_JP", "de":"de_DE", "fr":"fr_CA", "es":"es_ES",
+                      "ko":"ko_KR", "zh-CN":"zh_Hans_CN", "zh-TW":"zh_TW", "pt-BR":"pt_BR", "ru":"ru_RU"}.items():
+        assert languages[code]["language_help"] in output("--help", LC_ALL="", LC_MESSAGES="",
+                                                       LANG=loc+".UTF-8", LMSDECK_LANG="")
     assert languages["ja"]["language_help"] in output("--lang", "auto", "--help")
     assert languages["fr"]["language_help"] in output("--help", LMSDECK_LANG="fr")
     assert subprocess.run([binary, "--lang", "xx", "--help"], env=env,
@@ -56,7 +70,7 @@ with tempfile.TemporaryDirectory() as tmp:
         os.write(master, keys.encode())
 
     try:
-        current = languages["en"]
+        current = languages["ja"]
         for code in sorted(languages, key=lambda key: key == "en"):
             expect(current["quit"], "L")
             expect(current["lang_pick"], code + "\r")
@@ -71,4 +85,4 @@ with tempfile.TemporaryDirectory() as tmp:
             proc.wait()
         os.close(master)
         os.close(slave)
-print("PASS  English default / auto / overrides / SSH / live switching and help in 10 languages")
+print("PASS  locale detection / English fallback / overrides / SSH / live switching and help in 10 languages")

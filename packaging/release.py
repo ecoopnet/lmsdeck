@@ -2,6 +2,7 @@
 import argparse, hashlib, io, json, re, shutil, struct, subprocess, tarfile
 from pathlib import Path
 import notices
+import readme
 
 root=Path(__file__).resolve().parent.parent
 targets={
@@ -70,7 +71,9 @@ def assemble(owner):
     repo=f'https://github.com/{owner}/lmsdeck'
     package=out/'npm'
     package.mkdir(exist_ok=True)
-    docs={name:((root/name).read_bytes(),0o644) for name in ('LICENSE','README.md','README.ja.md')}
+    docs={'LICENSE':((root/'LICENSE').read_bytes(),0o644)}
+    for name in ('README.md','README.ja.md'):
+        docs[name]=(readme.packaged(root,name,owner+'/lmsdeck',version),0o644)
     licenses = notices.collect(targets.values())
     docs[notices.FILENAME] = (licenses, 0o644)
     for name,(data,_) in docs.items(): (package/name).write_bytes(data)
@@ -98,6 +101,9 @@ def assemble(owner):
     with tarfile.open(files[-1]) as tar:
         if tar.extractfile('package/'+notices.FILENAME).read() != licenses:
             raise ValueError("Incomplete dependency notices in npm archive")
+        for name in ('README.md','README.ja.md'):
+            if tar.extractfile('package/'+name).read() != docs[name][0]:
+                raise ValueError(f'Incorrect media links in {name}')
         for filename in ['lmsdeck']+['bin/'+k+'/lmsdeck' for k in targets]:
             if not tar.getmember('package/'+filename).mode&0o111:raise ValueError(filename)
     formula=out/'lmsdeck.rb'

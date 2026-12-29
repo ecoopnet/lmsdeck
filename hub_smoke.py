@@ -1,4 +1,4 @@
-"""Test a copy with only the curl executable replaced. No remote requests."""
+"""Replace curl and the OS Trash commands only in a throwaway build."""
 import os, shutil, subprocess, tempfile
 from pathlib import Path
 
@@ -30,6 +30,25 @@ else:
     src=path.read_text()
     assert src.count('"/usr/bin/curl"')==1
     path.write_text(src.replace('"/usr/bin/curl"', 'r#"'+str(mock)+'"#'))
+    trash=test/'mock-trash'
+    trash.write_text("""#!/usr/bin/env python3
+import os,sys
+from pathlib import Path
+root = Path(os.environ['HOME']).resolve()/'.lmstudio'
+args = sys.argv[1:]
+if sys.platform != 'darwin':
+    assert args.pop(0) == 'trash'
+assert args == [str(root/'models/vendor/beta')]
+assert (root/'mode').read_text() == 'valid'
+Path(args[0]).rename(root/'test-trash')
+""")
+    trash.chmod(0o700)
+    path=test/'src/main.rs'
+    src=path.read_text()
+    for native in ('"/usr/bin/trash"', '"/usr/bin/gio"'):
+        assert src.count(native)==1
+        src=src.replace(native, 'r#"'+str(trash)+'"#')
+    path.write_text(src)
     env=dict(os.environ,CARGO_TARGET_DIR=str(Path('target/hub-smoke').resolve()))
     subprocess.run(['cargo','build','--offline','--release','--locked'],cwd=test,check=True,env=env)
     subprocess.run(['python3','smoke.py','--hub'],check=True)

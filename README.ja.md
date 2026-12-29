@@ -2,7 +2,9 @@
 
 macOS・Linux・Windows の端末から LM Studio を操作できます。モデルのあるマシン、SSH、HTTP API の3通りで利用できます。APIに接続するだけなら手元に LM Studio や `lms` は不要です。
 
-[English](README.md) · [配布ファイル](https://github.com/ecoopnet/lmsdeck/releases/tag/v0.2.0)
+[English](README.md) · [配布ファイル](https://github.com/ecoopnet/lmsdeck/releases/tag/v0.2.1)
+
+![2件のロード済みモデル、コンテキスト長、並列数が分かる一覧画面](docs/media/lmsdeck-ja.png)
 
 ## インストール
 
@@ -18,15 +20,23 @@ lmsdeck --lang ja
 
 ```sh
 # macOS・Linux で npm または Bun を使う場合
-npm install -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.0/lmsdeck-0.2.0.tgz
-bun add -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.0/lmsdeck-0.2.0.tgz
+npm install -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1.tgz
+bun add -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1.tgz
 
 # Debian・Ubuntu でダウンロード済みのファイルを使う場合
-sudo apt install "./lmsdeck_0.2.0-1_$(dpkg --print-architecture).deb"
+sudo apt install "./lmsdeck_0.2.1-1_$(dpkg --print-architecture).deb"
 
 # Rust stable と C コンパイラでソースから導入する場合
 cargo install --locked --path .
 ```
+
+## 操作デモ
+
+モデルを選び、**d** で移動対象を確認してから **Esc** で取り消します。続いて **L** で日本語から英語に切り替え、日本語に戻します。デモ用の架空のモデルを使い、ファイルは移動していません。
+
+![モデルの選択、ゴミ箱への移動の取り消し、言語の切り替えをキー表示付きで紹介するGIF](docs/media/lmsdeck-ja.gif)
+
+[MP4で見る](https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1-demo-ja.mp4) · [English demo](README.md#see-it-in-action)
 
 ## 接続確認
 
@@ -98,7 +108,9 @@ REST v1 では未ロードのモデルを選び Enter でロードします。�
 - 英語 `en`、日本語 `ja`、簡体字中国語 `zh-CN`、繁体字中国語 `zh-TW`、韓国語 `ko`
 - スペイン語 `es`、ドイツ語 `de`、フランス語 `fr`、ブラジルポルトガル語 `pt-BR`、ロシア語 `ru`
 
-`--lang`、環境変数 `LMSDECK_LANG`、英語の順で決まります。`--lang auto` では LC_ALL、LC_MESSAGES、LANG の順に最初の空でない設定を使い、未対応なら英語になります。毎回日本語にしたい場合はシェル設定に `export LMSDECK_LANG=ja` を追加してください。モデル名、外部コマンドの原文、確認語の `force` と `trash` は変わりません。
+既定では `LC_ALL`、`LC_MESSAGES`、`LANG` の順に最初の空でない値を使います。たとえば先頭の2つが未設定で `LANG=ja_JP.UTF-8` なら日本語です。未対応の言語、`C`、`POSIX`、言語設定なしの場合は英語になります。
+
+明示した `--lang`、環境変数 `LMSDECK_LANG`、自動判定の順に優先します。`--lang auto` は環境変数による指定があっても自動判定を使います。常に日本語にしたい場合は `export LMSDECK_LANG=ja`、自動判定に戻す場合は `unset LMSDECK_LANG` を実行します。`--ssh` では手元で選んだ言語を接続先に渡します。モデル名や外部コマンドの出力は元の表記を保ち、強制アンロードの確認語は全言語で `force` です。
 
 ## SSH
 
@@ -132,7 +144,7 @@ SSH 画面のヘッダには接続先のホスト名が出ます。モデル操�
 |w|現在の状態、待ち件数、API 接続元を再取得。CLI では `lmsdeck --who`|
 |F|選択したインスタンスを強制アンロード。対象を確認し、`force` と入力して Enter。Esc で中止|
 |i|モデル名や Hugging Face URL を入力し、lms get --select で選択|
-|d|索引と一致する標準保存先のフォルダを表示。trash と入力した場合のみゴミ箱に移動|
+|d|未ロードのモデルの対象フォルダを確認し、「キャンセル」か「ゴミ箱へ移動」を選択|
 |n|Hugging Face の新着公開 GGUF リポジトリを最大15件取得。番号指定後に lms で版を選択|
 |U|選択中のモデルを更新確認。公開 GGUF は同名ファイルと比較。その他は手動検索|
 |D|保存先・システム・ホームのディスク容量。CLI では `lmsdeck --disk`|
@@ -146,7 +158,11 @@ DISK はファイル容量（10進GB）。CACHE は索引の読み取り専用�
 
 新規ロードではモデルごとの既定値を優先し、未設定なら 4,096 トークン（最大長がそれより小さい場合は最大長）と並列1を初期候補にします。実行前に見積もりを確認する。切替・再設定は会話のキャッシュを失う。通常操作では処理中の解放を拒否するが、別クライアントの同時操作は避ける。ロードコマンド失敗時は旧モデル、ID、長さ、並列数の復元を試す。切断時の復旧保証はないため長時間操作は tmux 内を推奨。
 
-ゴミ箱へは同じ内容のハードリンク先もまとめて移すため、表示されたパスを確認する。追加ファイルや別の量子化が同居している場合は中止する。容量を解放するには別途ゴミ箱を空にする必要がある。削除後は LM Studio の再スキャンが必要な場合がある。
+### モデルをゴミ箱へ移動する
+
+ローカルまたは SSH の一覧で未ロードのモデルを選んで **d** を押します。最初は「キャンセル」が選択されています。**Tab** または **← →** で「ゴミ箱へ移動」を選び、**Enter** で実行します。マウス対応の端末ではボタンをクリックできます。**Esc** で中止できます。確認のための文字入力は不要です。
+
+対象には同じファイルのハードリンク先も含まれます。長い一覧は「次のページ」、スクロール、**End** で最後まで確認してください。ページを移動すると選択は「キャンセル」に戻ります。実行直前に索引、フォルダの内容、ロード状態を再確認します。追加ファイルや別の量子化が同居する場合は移動を中止します。SSH では接続先のゴミ箱に移動します。容量の解放には別途ゴミ箱を空にする必要があります。移動後も一覧に残る場合は、LM Studio が再スキャンしてから **r** で更新します。
 
 ## 追加と更新
 
@@ -175,6 +191,6 @@ F は通常の待機チェックを省いて、指定 ID に lms unload を実�
 
 ## 開発とテスト
 
-CIでは、10言語でローカル、REST v1、REST v0、OpenAI互換の画面を描画します。横幅は32〜160列の各幅、高さは10・14・15・19・20・24行です。端末で同じ表示テストを実行するには `LMSDECK_TEST_ALL_SIZES=1 cargo test --release --locked ui::tests` を使います。
+CIでは、10言語でローカル、REST v1、REST v0、OpenAI互換の画面を描画します。横幅は32〜160列の各幅、高さは10・14・15・19・20・24行です。端末で同じ表示テストを実行するには `LMSDECK_TEST_ALL_SIZES=1 cargo test --release --locked ui::` を使います。
 
 `cargo test --locked` で翻訳の整合性、折り返し、画面幅ごとの表示を確認し、`cargo build --release --locked` でビルドします。APIに関する試験は `python3 api_smoke.py`、各種CLIの探索は `python3 portable_smoke.py` で実行できます。実モデルや本物のトークンは不要です。全手順は[開発ガイド](https://github.com/ecoopnet/lmsdeck#development)にあります。

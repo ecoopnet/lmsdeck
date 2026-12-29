@@ -185,7 +185,7 @@ def interactive():
 with tempfile.TemporaryDirectory() as base, ThreadingHTTPServer(("127.0.0.1", 0), Mock) as server:
     url = "http://127.0.0.1:" + str(server.server_port)
     env = {k: v for k, v in os.environ.items() if not k.startswith("LMSDECK_") and k != "HOME"}
-    env.update(PATH=base, TERM="xterm-256color", LMSDECK_LMS=str(Path(base, "missing-lms")),
+    env.update(PATH=base, LC_ALL="C", TERM="xterm-256color", LMSDECK_LMS=str(Path(base, "missing-lms")),
                http_proxy="http://127.0.0.1:1", all_proxy="http://127.0.0.1:1", no_proxy="")
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()

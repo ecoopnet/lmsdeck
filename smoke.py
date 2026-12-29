@@ -44,17 +44,16 @@ else: sys.exit(2)
     cli.chmod(0o700)
     directory=root/'models/vendor/beta'
     directory.mkdir(parents=True)
-    weights=directory/'weights.gguf'
+    weights=directory/('weights-00001-of-00002.gguf' if hub else 'weights.gguf')
     weights.write_bytes(b'test')
     (root/'.internal').mkdir()
     index=dict(domain='llm',sourceDirectoryType='user',entryPoint=dict(relPath='vendor/beta',absPath=str(weights),rootAbsolutePath=str(root/'models')),containingDirAbsolutePath=str(directory),selfFiles=[dict(absPath=str(weights),sizeBytes=4)])
     (root/'.internal/model-index-cache.json').write_text(json.dumps(dict(models=[index])))
     if hub:
-        weights=directory/'weights-00001-of-00002.gguf'
-        weights.write_bytes(b'test')
         second=directory/'weights-00002-of-00002.gguf'
         second.write_bytes(b'test')
         index['entryPoint']['absPath']=str(weights)
+        index['selfFiles']=[dict(absPath=str(p),sizeBytes=p.stat().st_size) for p in (weights,second)]
         models[1]['path']='vendor/beta/'+weights.name
         (root/'ls').write_text(json.dumps(models))
         index['entryPoint']['relPath']=models[1]['path']
@@ -101,9 +100,18 @@ else: sys.exit(2)
                 assert weights.read_bytes()==b'test'
                 if check=='corrupt':assert not dest.parent.exists()
                 else:assert dest.read_bytes()==dest.with_name(second.name).read_bytes()==b'GGUF'
+            # The hub test build moves the fixture to a temporary folder.
+            menu('d')
+            step('キャンセル','\t')
+            step('› ゴミ箱へ移動','\r')
+            step('ゴミ箱への移動を確認しました','\r')
+            assert not directory.exists()
+            for shard in (weights,second):
+                assert (root/'test-trash'/shard.name).read_bytes()==b'test'
+            assert dest.read_bytes()==b'GGUF'
             menu('q')
             assert proc.wait(timeout=5)==0
-            print('PASS  activity / busy guard / invalid confirmation / changed target / force / feed / exact hash / rejected bad hash / separate revision / kept original')
+            print('PASS  activity / busy guard / invalid confirmation / changed target / force / feed / exact hash / rejected bad hash / separate revision / confirmed move of both test shards')
             sys.exit()
         menu('w')
         step('API サーバー停止中','\r')
@@ -156,7 +164,19 @@ else: sys.exit(2)
         step('Enter で一覧へ','\r')
         assert json.loads(ps.read_text())[0]['identifier']=='custom'
         menu('d')
-        step('trash','no\r')
+        step('キャンセル','\r')
+        menu('d')
+        step('キャンセル','\t')
+        step('› ゴミ箱へ移動','\x1b')
+        menu('d')
+        step('キャンセル','\x1b[C')
+        step('› ゴミ箱へ移動','')
+        prior_status=ps.read_text()
+        ps.write_text(json.dumps([dict(models[1],identifier='late',contextLength=4096)]))
+        os.write(master,b'\r')
+        step(json.loads(Path("locales/ja.json").read_text())["loaded_block"],'')
+        ps.write_text(prior_status)
+        os.write(master,b'\r')
         assert weights.exists()
         (directory/'extra').touch()
         menu('d')

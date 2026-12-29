@@ -4,6 +4,8 @@ Manage LM Studio models from a terminal on macOS, Linux or Windows. Run lmsdeck 
 
 [日本語ガイド](README.ja.md) · [Releases](https://github.com/ecoopnet/lmsdeck/releases) · [Packaging guide](https://github.com/ecoopnet/lmsdeck/blob/main/packaging/README.md)
 
+![lmsdeck showing a sample catalog with two active models, context length and parallel requests](docs/media/lmsdeck-en.png)
+
 ## Get started
 
 ```sh
@@ -13,6 +15,14 @@ lmsdeck
 ```
 
 If you already have a server URL, try `lmsdeck --api https://studio.example.org --doctor` with your own host. Omit `--doctor` to open the dashboard. Press **?** for available shortcuts, **L** for languages, or **q** to quit. Use a UTF-8 terminal of at least 32 × 10 cells. We recommend 80 × 24 or larger.
+
+### See it in action
+
+Choose an unloaded model, press **d** to review its folders, then press **Esc** to keep it. Press **L** to switch languages without restarting. The demo uses a sample catalog and leaves all files in place.
+
+![Keyboard demo of selecting a model, canceling Move to Trash and switching from English to Japanese and back](docs/media/lmsdeck-en.gif)
+
+[Watch the MP4](https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1-demo-en.mp4) · [日本語のデモ](README.ja.md#操作デモ)
 
 ## Install
 
@@ -25,14 +35,14 @@ Choose one method. Check the version with `lmsdeck --version`. When downloading 
 | Windows, ARM64 or x64 | Extract the matching Windows ZIP and run `.\lmsdeck.exe --doctor` in PowerShell |
 | macOS and Linux with npm or Bun | Install the release tarball with either command below |
 
-The [v0.2.0 release](https://github.com/ecoopnet/lmsdeck/releases/tag/v0.2.0) includes standalone binaries. On macOS and Linux, extract the appropriate `.tar.gz` and put `lmsdeck` in a directory on your `PATH`. macOS binaries are not notarized. Windows packages are unsigned.
+The [v0.2.1 release](https://github.com/ecoopnet/lmsdeck/releases/tag/v0.2.1) includes standalone binaries. On macOS and Linux, extract the appropriate `.tar.gz` and put `lmsdeck` in a directory on your `PATH`. macOS binaries are not notarized. Windows packages are unsigned.
 
 ```sh
-npm install -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.0/lmsdeck-0.2.0.tgz
-bun add -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.0/lmsdeck-0.2.0.tgz
+npm install -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1.tgz
+bun add -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1.tgz
 
 # Debian or Ubuntu, from the directory containing the downloaded file
-sudo apt install "./lmsdeck_0.2.0-1_$(dpkg --print-architecture).deb"
+sudo apt install "./lmsdeck_0.2.1-1_$(dpkg --print-architecture).deb"
 
 # Build from a checkout with stable Rust and a native C compiler
 cargo install --locked --path .
@@ -102,7 +112,9 @@ On native v1, press **Enter** on an unloaded model. Leave the context blank to u
 
 ## Language
 
-**English is the default**, regardless of your system locale. Press **L**, type a number or language code, and press Enter to switch for the current session. On a small screen, press End to reach the bottom of the list first.
+lmsdeck follows the terminal locale. It reads the first nonempty value of `LC_ALL`, `LC_MESSAGES`, then `LANG`. For example, `LANG=ja_JP.UTF-8` selects Japanese when neither higher-priority variable is set. An unsupported or missing locale, including `C` or `POSIX`, falls back to English.
+
+Press **L**, type a number or language code, and press Enter to switch for the current session. On a small screen, press End to reach the bottom of the list first.
 
 | Code | Language | Code | Language |
 |---|---|---|---|
@@ -119,9 +131,9 @@ lmsdeck --lang auto
 export LMSDECK_LANG=de
 ```
 
-The command line overrides `LMSDECK_LANG`. Use `auto` to read the first nonempty value of `LC_ALL`, `LC_MESSAGES`, or `LANG`. An unsupported system locale falls back to English. An invalid explicit choice produces an error. To restore the default, run `unset LMSDECK_LANG`.
+An explicit `--lang` overrides `LMSDECK_LANG`. Use `--lang auto` to follow the terminal locale even if an override is set. An invalid explicit choice produces an error. Run `unset LMSDECK_LANG` to remove the environment override. With `--ssh`, the client passes its selected language to the host.
 
-Model names, paths, external command output and system errors retain their original text. The confirmation words `force` and `trash` stay the same in every language.
+Model names, paths, external command output and system errors retain their original text. Force unload still requires the word `force` in every language.
 
 ## Connect over SSH
 
@@ -151,10 +163,16 @@ Press **?** in the dashboard for the keys available on your connection. Ctrl+Z a
 | u, F | Unload normally, or type `force` to bypass the activity check. |
 | w | Inspect instance status, queue counts and visible API connections. |
 | i, n, U | Search and install, browse recent public GGUF repositories, or check for updates. |
-| d | Review file paths and type `trash` to move eligible model files to the Trash. |
+| d | Review the folders of an unloaded model and choose **Cancel** or **Move to Trash**. |
 | D | Inspect model storage, system and home volumes. |
 | r, L, ?, q | Refresh, change language, show help or quit. |
 | Ctrl+Z | Suspend the dashboard in a job-control shell. Run `fg` to resume. |
+
+### Move a model to the Trash
+
+Press **d** on an unloaded model in the local or SSH dashboard. **Cancel** is selected initially. Use **Tab** or **← →** to choose a button, then press **Enter**. You can also click a button in terminals that support mouse events. **Esc** closes the dialog. There is no word to type.
+
+Read the full list of folders, including any matching hard-linked copies. On a small screen, select **Next page**, scroll or press **End** to reach the final page. The selection returns to **Cancel** when the page changes. lmsdeck checks the model index, folder contents and loaded instances again before moving anything. Extra files or another quantization in the same folder will block the move. Over SSH, the Trash belongs to the host. Press **r** to refresh the list after LM Studio rescans the folders.
 
 ### Review a change
 
@@ -175,7 +193,7 @@ cargo fmt --check
 cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
-LMSDECK_TEST_ALL_SIZES=1 cargo test --release --locked ui::tests
+LMSDECK_TEST_ALL_SIZES=1 cargo test --release --locked ui::
 python3 api_smoke.py
 python3 portable_smoke.py
 python3 language_smoke.py
