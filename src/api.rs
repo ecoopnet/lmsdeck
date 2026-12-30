@@ -35,6 +35,7 @@ struct Endpoint {
     root: String,
     kind: Option<Kind>,
     permits_token: bool,
+    scope: guard::Scope,
 }
 impl Endpoint {
     fn parse(input: &str) -> Result<Self> {
@@ -95,6 +96,7 @@ impl Endpoint {
         Ok(Self {
             root: format!("{scheme}://{authority}{base}"),
             kind,
+            scope: guard::Scope::api(host),
             permits_token: scheme == "https"
                 || ip.is_some_and(|n| n.is_loopback())
                 || host.eq_ignore_ascii_case("localhost"),
@@ -301,7 +303,7 @@ fn decode(kind: Kind, data: &Value, address: &str) -> Result<Catalog> {
                         "modelKey":id,"identifier":instance,
                         "contextLength":x["config"]["context_length"].as_u64(),
                         "parallel":x["config"]["parallel"].as_u64(),
-                        "config":x["config"]
+                        "config":x["config"],"loadedAt":x["loaded_at"]
                     }));
                 }
             } else if row["loaded_instances"].is_null() {
@@ -345,7 +347,22 @@ impl Client {
         out.push(tr!(api_activity).into());
         Ok(out.join("\n"))
     }
-    fn load(&self, t: &mut Screen, m: &Value) -> Result<()> {
+    // Other clients do not take our file lock. Re-read after a short gap,
+    // especially for JIT loads that can appear while the user confirms.
+    fn before_write(&self, valid: impl Fn(&Catalog) -> bool) -> Result<Catalog> {
+        let read = || -> Result<Catalog> {
+            let c = self.catalog()?;
+            if !valid(&c) {
+                return Err(tr!(changed).into());
+            }
+            Ok(c)
+        };
+        read()?;
+        std::thread::sleep(transaction::SETTLE);
+        read()
+    }
+    fn load(&self, t: &mut Screen, c: &Catalog, m: &Value) -> Result<()> {
+        let ticket = self.endpoint.scope.prepare()?;
         let id = identifier(m, "modelKey")?;
         let limit = m["maxContextLength"].as_u64().filter(|&n| n > 0);
         let mut body = json!({"model":id,"echo_load_config":true});
@@ -369,24 +386,34 @@ impl Client {
         if !ui::confirm(t, &format!("{details}\n{}", tr!(api_load)))? {
             return Ok(());
         }
+        let mut writer = ticket.acquire()?;
         ui::busy(t, tr!(loading), id)?;
-        let fresh = self.catalog()?;
-        if !fresh.models.iter().any(|v| v == m) || !fresh.instances(m).is_empty() {
-            return Err(tr!(changed).into());
-        }
+        let fresh = self.before_write(|now| {
+            now.models.contains(m)
+                && transaction::absent(m, &now.active)
+                && transaction::unchanged(&c.active, &now.active)
+        })?;
+        writer.mark()?;
         let response = self.native("/load", Some(body.clone()))?;
         let instance = identifier(&response, "instance_id").map_err(|_| tr!(api_uncertain))?;
         let refreshed = self.catalog().map_err(|_| tr!(api_uncertain))?;
-        if !refreshed.instances(m).iter().any(|v| {
-            v["identifier"] == instance
-                && (body["context_length"].is_null()
-                    || v["contextLength"] == body["context_length"])
-        }) {
+        if !refreshed.models.contains(m)
+            || !transaction::verify_addition(
+                &fresh.active,
+                &refreshed.active,
+                m,
+                instance,
+                body["context_length"].as_u64(),
+                None,
+            )
+        {
             return Err(tr!(verify_load).into());
         }
+        drop(writer);
         ui::notice(t, tr!(loaded_ok), instance)
     }
-    fn force(&self, t: &mut Screen, items: &[Value]) -> Result<()> {
+    fn force(&self, t: &mut Screen, m: &Value, items: &[Value]) -> Result<()> {
+        let ticket = self.endpoint.scope.prepare()?;
         let picked = choose(t, items, tr!(unload_number))?;
         let id = identifier(&picked, "identifier")?;
         let msg = tr!(
@@ -399,21 +426,21 @@ impl Client {
         if ui::input(t, tr!(force), &format!("{}\n{msg}", self.address()))? != "force" {
             return Ok(());
         }
+        let mut writer = ticket.acquire()?;
         ui::busy(t, tr!(unloading), id)?;
-        if !self.catalog()?.active.contains(&picked) {
-            return Err(tr!(changed).into());
-        }
+        let fresh =
+            self.before_write(|now| now.models.contains(m) && now.active.contains(&picked))?;
+        writer.mark()?;
         let response = self.native("/unload", Some(json!({"instance_id":id})))?;
+        std::thread::sleep(transaction::SETTLE);
+        let after = self.catalog().map_err(|_| tr!(api_uncertain))?;
         if response["instance_id"] != id
-            || self
-                .catalog()
-                .map_err(|_| tr!(api_uncertain))?
-                .active
-                .iter()
-                .any(|v| v["identifier"] == id)
+            || !after.models.contains(m)
+            || !transaction::released(&fresh.active, &after.active, &picked)
         {
             return Err(tr!(unload_failed).into());
         }
+        drop(writer);
         ui::notice(t, tr!(unloaded), id)
     }
     fn download(&self, t: &mut Screen) -> Result<()> {
@@ -425,10 +452,17 @@ impl Client {
         if name.is_empty() {
             return Ok(());
         }
+        self.download_model(t, &name)
+    }
+    pub(super) fn download_model(&self, t: &mut Screen, name: &str) -> Result<()> {
+        if self.kind() != Some(Kind::Native) {
+            return Err(tr!(api_readonly).into());
+        }
         let link = name.strip_prefix("https://huggingface.co/");
-        if !hub::repo(link.unwrap_or(&name)) {
+        if !hub::repo(link.unwrap_or(name)) {
             return Err(tr!(specify).into());
         }
+        let ticket = self.endpoint.scope.prepare()?;
         let mut body = json!({"model":name});
         let mut details = format!("{}\n{name}", self.address());
         if link.is_some() {
@@ -444,8 +478,14 @@ impl Client {
         if !ui::confirm(t, &format!("{details}\n{}", tr!(api_download)))? {
             return Ok(());
         }
-        ui::busy(t, tr!(install), &name)?;
-        let mut result = self.native("/download", Some(body))?;
+        ui::busy(t, tr!(install), name)?;
+        // Only the submission mutates state. A server-side job can continue
+        // after the user leaves the progress screen.
+        let mut result = {
+            let mut writer = ticket.acquire()?;
+            writer.mark()?;
+            self.native("/download", Some(body))?
+        };
         let job = field(&result, "job_id").to_owned();
         loop {
             if !job.is_empty() && result["job_id"] != job {
@@ -453,7 +493,7 @@ impl Client {
             }
             let state = match field(&result, "status") {
                 "completed" | "already_downloaded" => {
-                    return ui::notice(t, tr!(download_done), &name)
+                    return ui::notice(t, tr!(download_done), name)
                 }
                 "failed" => return Err(tr!(download_failed).into()),
                 "downloading" => tr!(api_downloading),
@@ -503,9 +543,9 @@ impl Client {
         }
         let items = c.instances(m);
         match b {
-            10 | 13 if items.is_empty() => self.load(t, m),
+            10 | 13 if items.is_empty() => self.load(t, c, m),
             10 | 13 => Err(tr!(api_loaded).into()),
-            b'F' => self.force(t, &items),
+            b'F' => self.force(t, m, &items),
             _ => Err(tr!(api_busy).into()),
         }
     }

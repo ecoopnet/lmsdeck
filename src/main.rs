@@ -2,12 +2,16 @@ include!(concat!(env!("OUT_DIR"), "/messages.rs"));
 mod activity;
 mod api;
 mod connection;
-use connection::{home, lms, loaded, query, Connection, Source};
+use connection::{home, lms, loaded, Connection, Source};
 mod estimate;
+mod guard;
 mod hub;
 mod i18n;
 mod remote;
+#[cfg(unix)]
+mod removal;
 mod storage;
+mod transaction;
 mod ui;
 use serde_json::Value;
 use std::{
@@ -38,15 +42,24 @@ fn size(v: &Value) -> String {
         .unwrap_or_else(|| "—".into())
 }
 
-fn cache() -> Result<Vec<Value>> {
-    let raw: Value =
+fn model_index() -> Result<Vec<Value>> {
+    let mut raw: Value =
         serde_json::from_slice(&fs::read(home()?.join(".internal/model-index-cache.json"))?)?;
-    Ok(raw["models"]
-        .as_array()
-        .ok_or(tr!(index))?
-        .iter()
-        .filter(|m| m["domain"] == "llm" && m["sourceDirectoryType"] == "user")
-        .cloned()
+    Ok(std::mem::take(
+        raw.get_mut("models")
+            .and_then(Value::as_array_mut)
+            .ok_or(tr!(index))?,
+    ))
+}
+
+fn cache() -> Result<Vec<Value>> {
+    Ok(model_index()?
+        .into_iter()
+        .filter(|m| {
+            m["domain"] == "llm"
+                && m["sourceDirectoryType"] == "user"
+                && m["deviceIdentifier"].is_null()
+        })
         .collect())
 }
 
@@ -80,7 +93,7 @@ struct Catalog {
 }
 impl Catalog {
     fn local() -> Result<Self> {
-        let list = query(&["ls", "--llm"]).or_else(|_| query(&["ls"]));
+        let list = connection::installed();
         let (models, active, source) = match list {
             Ok(models) => match loaded() {
                 Ok(active) => (models, active, Source::Local),
@@ -172,40 +185,6 @@ fn idle(m: &Value) -> Result<()> {
     Ok(())
 }
 
-fn current_instance(m: &Value) -> Result<Value> {
-    let id = safe_arg(field(m, "identifier"))?;
-    let mut live = loaded()?.into_iter().filter(|x| x["identifier"] == id);
-    let current = live.next().ok_or(tr!(gone))?;
-    if live.next().is_some()
-        || !same(&current, m)
-        || [
-            "path",
-            "modelKey",
-            "indexedModelIdentifier",
-            "parallel",
-            "contextLength",
-        ]
-        .iter()
-        .any(|k| current[*k] != m[*k])
-    {
-        return Err(tr!(changed).into());
-    }
-    Ok(current)
-}
-
-fn unload(m: &Value, force: bool) -> Result<()> {
-    let current = current_instance(m)?;
-    let id = safe_arg(field(&current, "identifier"))?;
-    if !force {
-        idle(&current)?;
-    }
-    execute(lms()?.args(["unload", id]))?;
-    if loaded()?.iter().any(|x| x["identifier"] == id) {
-        return Err(tr!(unload_failed).into());
-    }
-    Ok(())
-}
-
 fn default_context(m: &Value, max: u64) -> u64 {
     let rel = Path::new(field(m, "path"));
     if !rel.as_os_str().is_empty()
@@ -252,20 +231,27 @@ fn load_cmd(m: &Value, ctx: u64, parallel: u64, id: &str) -> Result<Command> {
     Ok(cmd)
 }
 
-fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Result<()> {
+fn load(
+    t: &mut Screen,
+    c: &Catalog,
+    m: &Value,
+    old: Option<&Value>,
+    ticket: Option<guard::Ticket>,
+) -> Result<()> {
+    let estimate = ticket.is_none();
     ui::busy(t, tr!(checking), field(m, "modelKey"))?;
     let running = loaded()?;
-    let current = if let Some(x) = old {
-        Some(
+    if !transaction::unchanged(&c.active, &running) {
+        return Err(tr!(reselect).into());
+    }
+    let old = old
+        .map(|x| {
             running
                 .iter()
-                .find(|p| p["identifier"] == x["identifier"] && same(p, x))
-                .ok_or(tr!(reselect))?,
-        )
-    } else {
-        None
-    };
-    let old = current;
+                .find(|p| p["identifier"] == x["identifier"])
+                .ok_or(tr!(reselect))
+        })
+        .transpose()?;
     let prior = old.filter(|p| same(p, m));
     let max = m["maxContextLength"]
         .as_u64()
@@ -302,67 +288,15 @@ fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Resul
             ui::Decision::Apply => break (ctx, parallel, candidate.ambiguous),
         }
     };
-    let id = prior.map(|x| field(x, "identifier")).unwrap_or("");
-    let mut cmd = load_cmd(m, ctx, parallel, id)?;
-    if ambiguous {
-        let check = estimate::Estimate::get(m, ctx, parallel)?;
-        if !check.success || !check.ambiguous {
-            return Err(tr!(selection).into());
-        }
-        cmd.arg("--yes");
-    }
-    if let Some(ms) = prior
-        .and_then(|x| x["ttlMs"].as_u64())
-        .filter(|ms| *ms >= 1000)
-    {
-        cmd.args(["--ttl", &(ms / 1000).to_string()]);
-    }
-    if let Some(p) = old {
-        idle(&current_instance(p)?)?;
-        ui::busy(t, tr!(unloading_old), field(p, "identifier"))?;
-        unload(p, false)?;
-    }
-    ui::busy(t, tr!(loading), field(m, "modelKey"))?;
-    if let Err(e) = execute(&mut cmd) {
-        if let Some(p) = old {
-            let live = loaded()?;
-            if !live
-                .iter()
-                .any(|x| same(x, p) || same(x, m) || x["identifier"] == p["identifier"])
-            {
-                ui::busy(t, tr!(restoring), field(p, "identifier"))?;
-                let mut restore = load_cmd(
-                    p,
-                    p["contextLength"].as_u64().ok_or(tr!(previous))?,
-                    p["parallel"].as_u64().unwrap_or(1),
-                    field(p, "identifier"),
-                )?;
-                if let Some(ms) = p["ttlMs"].as_u64().filter(|ms| *ms >= 1000) {
-                    restore.args(["--ttl", &(ms / 1000).to_string()]);
-                }
-                if estimate::Estimate::get(
-                    p,
-                    p["contextLength"].as_u64().unwrap_or_default(),
-                    p["parallel"].as_u64().unwrap_or(1),
-                )?
-                .ambiguous
-                {
-                    restore.arg("--yes");
-                }
-                execute(&mut restore)?;
-                return Err(tr!(restored, e = e).into());
-            }
-        }
-        return Err(e);
-    }
-    if !loaded()?.iter().any(|x| {
-        same(x, m)
-            && x["contextLength"] == ctx
-            && x["parallel"] == parallel
-            && (id.is_empty() || x["identifier"] == id)
-    }) {
-        return Err(tr!(verify_load).into());
-    }
+    let plan = transaction::LoadPlan {
+        catalog: c,
+        model: m,
+        old,
+        ctx,
+        parallel,
+        ambiguous,
+    };
+    plan.apply(t, ticket.ok_or(tr!(canceled))?)?;
     ui::notice(
         t,
         tr!(loaded_ok),
@@ -372,112 +306,6 @@ fn load(t: &mut Screen, m: &Value, old: Option<&Value>, estimate: bool) -> Resul
             tr!(length)
         ),
     )
-}
-
-// Only trash directories whose complete contents match the local model index.
-#[cfg(unix)]
-fn removal_plan(m: &Value) -> Result<Vec<PathBuf>> {
-    use std::os::unix::fs::MetadataExt;
-    let entries = cache()?;
-    let item = entries
-        .iter()
-        .find(|v| {
-            let path = field(&v["entryPoint"], "relPath");
-            !path.is_empty()
-                && (path == field(m, "path") || path == field(m, "indexedModelIdentifier"))
-        })
-        .ok_or(tr!(index_mismatch))?;
-    let root = home()?.join("models").canonicalize()?;
-    if let Some(custom) = env::var_os("LMSDECK_MODELS_DIR") {
-        let path = PathBuf::from(custom);
-        if !path.is_absolute() || path.canonicalize()? != root {
-            return Err(tr!(standard_only).into());
-        }
-    }
-    let dir = PathBuf::from(field(item, "containingDirAbsolutePath"));
-    if dir.canonicalize()? != dir || dir.parent().and_then(Path::parent) != Some(root.as_path()) {
-        return Err(tr!(standard_only).into());
-    }
-    let files = item["selfFiles"].as_array().ok_or(tr!(manifest))?;
-    if files.is_empty() {
-        return Err(tr!(empty).into());
-    }
-    let mut expected = Vec::new();
-    let mut links = 1;
-    for file in files {
-        let path = PathBuf::from(field(file, "absPath"));
-        let meta = path.symlink_metadata()?;
-        if path.parent() != Some(&dir) || !meta.is_file() || file["sizeBytes"] != meta.len() {
-            return Err(tr!(files_modified).into());
-        }
-        links = links.max(meta.nlink());
-        expected.push((
-            path.file_name().ok_or(tr!(filename))?.to_owned(),
-            meta.dev(),
-            meta.ino(),
-        ));
-    }
-    expected.sort();
-    let mut plan = vec![];
-    for entry in fs::read_dir(dir.parent().unwrap())? {
-        let entry = entry?;
-        if !entry.file_type()?.is_dir() {
-            continue;
-        }
-        let mut contents = vec![];
-        for child in fs::read_dir(entry.path())? {
-            let child = child?;
-            if child.file_name() == ".DS_Store" && child.file_type()?.is_file() {
-                continue;
-            }
-            let meta = child.metadata()?;
-            contents.push((child.file_name(), meta.dev(), meta.ino()));
-        }
-        contents.sort();
-        if contents == expected {
-            plan.push(entry.path());
-        }
-    }
-    if !plan.contains(&dir) || plan.len() as u64 != links {
-        return Err(tr!(protected).into());
-    }
-    plan.sort();
-    Ok(plan)
-}
-
-#[cfg(unix)]
-fn trash(t: &mut Screen, m: &Value) -> Result<()> {
-    let plan = removal_plan(m)?;
-    let paths = plan
-        .iter()
-        .map(|p| p.to_str().filter(|s| clean(s) == *s).ok_or(tr!(protected)))
-        .collect::<std::result::Result<Vec<_>, _>>()?;
-    if !ui::trash::confirm(t, &paths)? {
-        return Ok(());
-    }
-    let list = paths.join("\n");
-    ui::busy(t, tr!(trash_moving), &list)?;
-    if plan != removal_plan(m)? {
-        return Err(tr!(files_changed).into());
-    }
-    for x in loaded()? {
-        let path = home()?.join("models").join(field(&x, "path"));
-        if same(&x, m) || plan.iter().any(|dir| path.starts_with(dir)) {
-            return Err(tr!(loaded_block).into());
-        }
-    }
-    if cfg!(target_os = "macos") {
-        execute(Command::new("/usr/bin/trash").args(&plan))?;
-    } else {
-        execute(Command::new("/usr/bin/gio").arg("trash").args(&plan))?;
-    }
-    for p in &plan {
-        if p.try_exists()? {
-            return Err(tr!(folders_left).into());
-        }
-    }
-    ui::notice(t, tr!(trashed), &list)?;
-    Ok(())
 }
 
 fn row(c: &Catalog, m: &Value, width: usize) -> String {
@@ -519,7 +347,11 @@ fn action(
     b: u8,
     c: &Catalog,
     selected: Option<&Value>,
+    #[cfg(unix)] history: &mut removal::History,
 ) -> Result<()> {
+    if b == b'n' {
+        return ui::discover::browse(t, connection, c);
+    }
     if let Connection::Api(client) = connection {
         return client.action(t, b, c, selected);
     }
@@ -533,35 +365,42 @@ fn action(
     if c.source != Source::Local {
         return Err(c.source.note().into());
     }
-    if b == b'n' {
-        return hub::discover(t);
-    }
     if b == b'i' {
         return ui::install(t);
+    }
+    #[cfg(unix)]
+    if b == b'z' {
+        return history.undo(t);
     }
     let m = selected.ok_or(tr!(no_models))?;
 
     let instances = c.instances(m);
+    // Include the instance picker in the review. A competing writer could
+    // otherwise complete a reload while this terminal waits for a number.
+    let ticket = matches!(b, b's' | b'p' | 10 | 13)
+        .then(|| guard::Scope::Local.prepare())
+        .transpose()?;
     match b {
         b'U' => hub::update(t, m),
         b'e' if instances.len() > 1 => {
             let x = choose(t, &instances, tr!(compare_number))?;
-            load(t, m, Some(&x), true)
+            load(t, c, m, Some(&x), None)
         }
-        b'e' => load(t, m, instances.first(), true),
+        b'e' => load(t, c, m, instances.first(), None),
         b's' if !instances.is_empty() => Err(tr!(already_loaded).into()),
         b's' if !c.active.is_empty() => {
             let x = choose(t, &c.active, tr!(unload_number))?;
-            load(t, m, Some(&x), false)
+            load(t, c, m, Some(&x), ticket)
         }
-        b's' | 10 | 13 if instances.is_empty() => load(t, m, None, false),
+        b's' | 10 | 13 if instances.is_empty() => load(t, c, m, None, ticket),
         b'p' | 10 | 13 => {
             let x = choose(t, &instances, tr!(edit_number))?;
-            load(t, m, Some(&x), false)
+            load(t, c, m, Some(&x), ticket)
         }
         b'u' | b'F' => {
+            let ticket = guard::Scope::Local.prepare()?;
             let picked = choose(t, &instances, tr!(unload_number))?;
-            let x = current_instance(&picked)?;
+            let x = transaction::current(&picked)?;
             let id = clean(safe_arg(field(&x, "identifier"))?);
             let force = b == b'F';
             let yes = if force {
@@ -579,7 +418,7 @@ fn action(
             };
             if yes {
                 ui::busy(t, tr!(unloading), &id)?;
-                unload(&x, force)?;
+                transaction::unload(ticket, &x, force)?;
                 ui::notice(t, tr!(unloaded), &id)?
             }
             Ok(())
@@ -587,9 +426,7 @@ fn action(
         #[cfg(not(unix))]
         b'd' => Err(tr!(unavailable).into()),
         #[cfg(unix)]
-        b'd' if instances.is_empty() => trash(t, m),
-        #[cfg(unix)]
-        b'd' => Err(tr!(unload_first).into()),
+        b'd' => history.remove(t, m),
         _ => Ok(()),
     }
 }

@@ -1,4 +1,6 @@
 use super::*;
+pub(super) mod discover;
+pub(super) mod transfer;
 #[cfg(unix)]
 pub(super) mod trash;
 use crossterm::{
@@ -138,24 +140,78 @@ fn pack(parts: &[String], width: usize) -> Vec<String> {
     lines
 }
 
-fn shortcuts(w: usize, h: usize, source: &Source) -> Vec<String> {
-    let mut parts = vec![
-        format!("? {}", tr!(help_short)),
-        format!("L {}", tr!(language)),
-        format!("q {}", tr!(quit)),
-    ];
-    for (key, label) in i18n::bindings(source) {
-        if matches!(key, "?" | "L" | "q" | "Ctrl+Z") {
+// The dashboard and the Hub share the same hierarchy. Keep the primary action
+// and exit/help visible, then add whole shortcuts as space permits.
+fn shortcut(key: &str, label: &str, primary: bool) -> Line<'static> {
+    let key = format!(" {key} ");
+    Line::from(vec![
+        if primary {
+            key.fg(BG).bg(MINT)
+        } else {
+            key.fg(BLUE).bg(PANEL)
+        }
+        .bold(),
+        format!(" {label}").fg(if primary { TEXT } else { DIM }),
+    ])
+}
+fn join_keys(left: &mut Line<'static>, right: Line<'static>, gap: usize) {
+    left.push_span(" ".repeat(gap));
+    for s in right.spans {
+        left.push_span(s);
+    }
+}
+fn key_bar(
+    width: usize,
+    first: Line<'static>,
+    more: &[(&str, &str)],
+    end: Line<'static>,
+) -> Vec<Line<'static>> {
+    // Keep the first secondary action (e.g. search in the Hub) next to the
+    // primary one, moving Help/Back to their own row on narrow terminals.
+    let mut left = first;
+    let mut rows = Vec::new();
+    for (i, &(key, label)) in more.iter().enumerate() {
+        let entry = shortcut(key, label, false);
+        if left.width() + entry.width() + 2 > width {
             continue;
         }
-        parts.push(format!("{key} {label}"));
-        if parts.last().is_some_and(|s| cells(s) > w) || pack(&parts, w).len() > h {
-            parts.pop();
+        if i == 0 || left.width() + entry.width() + end.width() + 4 <= width {
+            join_keys(&mut left, entry, 2);
         }
     }
-    pack(&parts, w)
+    if left.width() + end.width() + 2 > width {
+        rows.push(std::mem::take(&mut left));
+    }
+    let gap = width.saturating_sub(left.width() + end.width());
+    join_keys(&mut left, end, gap);
+    rows.push(left);
+    rows
 }
-
+fn shortcuts(
+    width: usize,
+    c: &Catalog,
+    current: Option<&Value>,
+    can_undo: bool,
+) -> Vec<Line<'static>> {
+    let mut end = shortcut("?", tr!(help_short), false);
+    join_keys(&mut end, shortcut("q", tr!(quit), false), 2);
+    let mut keys = vec![];
+    if can_undo && c.source == Source::Local {
+        keys.push(("z", tr!(undo_short)));
+    }
+    if let Some(m) = current {
+        let loaded = !c.instances(m).is_empty();
+        match c.source {
+            Source::Local if loaded => keys.push(("Enter", tr!(edit_short))),
+            Source::Local | Source::Api(api::Kind::Native, _) if !loaded && !c.unknown(m) => {
+                keys.push(("Enter", tr!(load_short)))
+            }
+            _ => (),
+        }
+    }
+    keys.extend([("/", tr!(find)), ("r", tr!(refresh)), ("↑↓", tr!(select))]);
+    key_bar(width, shortcut("n", tr!(new_models), true), &keys, end)
+}
 fn line(f: &mut Frame, r: Rect, i: u16, t: impl Into<Line<'static>>) {
     #[cfg(test)]
     assert!(i < r.height, "{}: row {i} beyond {:?}", i18n::code(), r);
@@ -307,6 +363,8 @@ struct View {
     query: String,
     search: bool,
     stats: Stats,
+    #[cfg(unix)]
+    history: removal::History,
 }
 impl View {
     fn items<'a>(&self, c: &'a Catalog) -> Vec<&'a Value> {
@@ -328,11 +386,23 @@ impl View {
         }
         let wide = a.width >= 102;
         let tall = a.height >= 20;
+        let tips = if self.search {
+            wrap_cells(tr!(filter_keys), a.width as usize)
+                .into_iter()
+                .map(|s| Line::from(s.fg(MINT)))
+                .collect()
+        } else {
+            #[cfg(unix)]
+            let can_undo = self.history.can_undo();
+            #[cfg(not(unix))]
+            let can_undo = false;
+            shortcuts(a.width as usize, c, items.get(self.pos).copied(), can_undo)
+        };
         let [head, meter, body, foot] = Layout::vertical([
             Constraint::Length(1),
             Constraint::Length(if tall { 2 } else { 0 }),
             Constraint::Fill(1),
-            Constraint::Length(if a.height >= 15 { 3 } else { 2 }),
+            Constraint::Length(tips.len() as u16),
         ])
         .areas(a);
         let mut h = vec![" lmsdeck ".bg(BLUE).fg(BG).bold()];
@@ -461,7 +531,12 @@ impl View {
             }
         }
         if items.is_empty() {
-            line(f, r, 1, fit(tr!(empty_filter), r.width as usize).fg(GOLD))
+            let label = if self.query.is_empty() {
+                tr!(no_models)
+            } else {
+                tr!(empty_filter)
+            };
+            line(f, r, 1, fit(label, r.width as usize).fg(GOLD));
         }
         for (i, m) in items.iter().enumerate().skip(start).take(n) {
             let y = (1 + i - start) as u16;
@@ -540,13 +615,8 @@ impl View {
         if let Some(m) = items.get(self.pos) {
             details(f, detail, c, m, wide)
         }
-        let tips = if self.search {
-            wrap_cells(tr!(filter_keys), foot.width as usize)
-        } else {
-            shortcuts(foot.width as usize, foot.height as usize, &c.source)
-        };
         for (i, s) in tips.into_iter().enumerate() {
-            line(f, foot, i as u16, s.fg(if i == 0 { MINT } else { DIM }))
+            line(f, foot, i as u16, s)
         }
     }
 }
@@ -704,7 +774,8 @@ pub fn dashboard(connection: &Connection) -> Result<()> {
                         continue;
                     }
                     K::Char(
-                        'F' | 'w' | 'q' | 'r' | 'D' | 'U' | 'n' | 'i' | 'd' | 's' | 'u' | 'p' | 'e',
+                        'F' | 'w' | 'q' | 'r' | 'D' | 'U' | 'n' | 'i' | 'd' | 'z' | 's' | 'u' | 'p'
+                        | 'e',
                     )
                     | K::Enter => {
                         let b = if let K::Char(ch) = key { ch as u8 } else { 13 };
@@ -721,7 +792,15 @@ pub fn dashboard(connection: &Connection) -> Result<()> {
                 return Ok(());
             }
             if b != b'r' {
-                if let Err(e) = action(connection, t, b, &c, selected.as_ref()) {
+                if let Err(e) = action(
+                    connection,
+                    t,
+                    b,
+                    &c,
+                    selected.as_ref(),
+                    #[cfg(unix)]
+                    &mut v.history,
+                ) {
                     if e.to_string() != tr!(canceled) {
                         notice(t, tr!(stopped_action), &e.to_string())?
                     }
@@ -1149,8 +1228,10 @@ pub fn install(t: &mut Screen) -> Result<()> {
 pub fn download(t: &mut Screen, s: &str) -> Result<()> {
     let mut cmd = lms()?;
     cmd.args(["get", "--select", safe_arg(s)?]);
-    if !with_shell(t, || cmd.status())?.success() {
-        return Err(tr!(download_cancel).into());
+    {
+        let mut writer = guard::Scope::Local.prepare()?.acquire()?;
+        writer.mark()?;
+        transfer::select(t, cmd, s)?;
     }
     notice(t, tr!(download_done), s)
 }
@@ -1370,7 +1451,8 @@ mod tests {
                 let keys = i18n::bindings(&c.source);
                 assert!(!keys
                     .iter()
-                    .any(|(key, _)| matches!(*key, "D" | "d" | "p" | "s" | "U" | "n" | "e" | "u")));
+                    .any(|(key, _)| matches!(*key, "D" | "d" | "p" | "s" | "U" | "e" | "u")));
+                assert!(keys.iter().any(|(k, _)| *k == "n"));
                 assert_eq!(
                     keys.iter().any(|(k, _)| *k == "F"),
                     kind == api::Kind::Native
@@ -1446,13 +1528,29 @@ mod tests {
                     let normalize = |s: &str| s.split_whitespace().collect::<String>();
                     for key in [
                         format!("? {}", tr!(help_short)),
-                        format!("L {}", tr!(language)),
+                        format!("n {}", tr!(new_models)),
                         format!("q {}", tr!(quit)),
                     ] {
                         assert!(
                             normalize(&rows).contains(&normalize(&key)),
                             "{code} {key} {rows}"
                         );
+                    }
+                    assert!(!normalize(&rows).contains(&normalize(&format!("L {}", tr!(language)))));
+                    assert!(i18n::bindings(&c.source).contains(&("L", tr!(language))));
+                    let undo_bar = shortcuts(w as usize, &c, c.models.first(), true);
+                    assert!(undo_bar.iter().all(|line| line.width() <= w as usize));
+                    if w >= 48 {
+                        let text: String = undo_bar.iter().map(ToString::to_string).collect();
+                        for key in [
+                            format!("z {}", tr!(undo_short)),
+                            format!("n {}", tr!(new_models)),
+                        ] {
+                            assert!(
+                                normalize(&text).contains(&normalize(&key)),
+                                "{code} {w} {text}"
+                            );
+                        }
                     }
                     v.search = true;
                     v.query = "日本語🦀".repeat(40);

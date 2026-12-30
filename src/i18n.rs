@@ -100,6 +100,7 @@ pub fn picker(t: &mut Screen) -> Result<()> {
 }
 pub fn bindings(source: &Source) -> Vec<(&'static str, &'static str)> {
     let mut bindings = vec![
+        ("n", tr!(new_models)),
         ("↑↓ / j k", tr!(select)),
         ("g / G", tr!(jump)),
         ("/", tr!(find)),
@@ -125,9 +126,9 @@ pub fn bindings(source: &Source) -> Vec<(&'static str, &'static str)> {
             },
         ),
         ("i", tr!(install)),
-        ("n", tr!(new_models)),
         ("U", tr!(updates)),
-        ("d", tr!(trash)),
+        ("d", tr!(remove_model)),
+        ("z", tr!(undo_trash)),
         ("D", tr!(disk_space)),
         ("r", tr!(refresh)),
         ("L", tr!(language)),
@@ -137,10 +138,10 @@ pub fn bindings(source: &Source) -> Vec<(&'static str, &'static str)> {
     ];
     bindings.retain(|(k, _)| match *k {
         "Ctrl+Z" => cfg!(unix),
-        "d" => cfg!(unix) && *source == Source::Local,
+        "d" | "z" => cfg!(unix) && *source == Source::Local,
         "w" => !matches!(source, Source::Api(api::Kind::OpenAI, _)),
-        "Enter" | "F" | "i" => matches!(source, Source::Local | Source::Api(api::Kind::Native, _)),
-        "s" | "p" | "e" | "u" | "n" | "U" => *source == Source::Local,
+        "Enter" | "F" | "i" => source.can_install(),
+        "s" | "p" | "e" | "u" | "U" => *source == Source::Local,
         "D" => !source.api(),
         _ => true,
     });

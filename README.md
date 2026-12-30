@@ -1,10 +1,10 @@
 # lmsdeck
 
-Manage LM Studio models from a terminal on macOS, Linux or Windows. Run lmsdeck on the model host, connect over SSH, or point it at a running HTTP API. An API client needs only the lmsdeck executable.
+Manage LM Studio models from a terminal on macOS, Linux or Windows. Run lmsdeck on the model host, connect over SSH, or point it at a running HTTP API. You can manage a server through its API without installing LM Studio on the client.
 
 [日本語ガイド](README.ja.md) · [Releases](https://github.com/ecoopnet/lmsdeck/releases) · [Packaging guide](https://github.com/ecoopnet/lmsdeck/blob/main/packaging/README.md)
 
-![lmsdeck showing a sample catalog with two active models, context length and parallel requests](docs/media/lmsdeck-en.png)
+![lmsdeck showing a sample catalog with two active models, context length and parallel requests](docs/media/dashboard-en.png)
 
 ## Get started
 
@@ -14,15 +14,15 @@ lmsdeck --doctor
 lmsdeck
 ```
 
-If you already have a server URL, try `lmsdeck --api https://studio.example.org --doctor` with your own host. Omit `--doctor` to open the dashboard. Press **?** for available shortcuts, **L** for languages, or **q** to quit. Use a UTF-8 terminal of at least 32 × 10 cells. We recommend 80 × 24 or larger.
+If you already have a server URL, try `lmsdeck --api https://studio.example.org --doctor` with your own host. Omit `--doctor` to open the dashboard. Press **n** to find models, **?** for the full list of shortcuts (including **L** for languages), or **q** to quit. Use a UTF-8 terminal of at least 32 × 10 cells. We recommend 80 × 24 or larger.
 
 ### See it in action
 
-Choose an unloaded model, press **d** to review its folders, then press **Esc** to keep it. Press **L** to switch languages without restarting. The demo uses a sample catalog and leaves all files in place.
+Press **d** to review a loaded model, unload it and move its files to the Trash. Press **z** to restore the files and reload the previous settings. The demo uses an isolated test catalog and simulated LM Studio commands.
 
-![Keyboard demo of selecting a model, canceling Move to Trash and switching from English to Japanese and back](docs/media/lmsdeck-en.gif)
+![Unloading a sample model, moving it to Trash, restoring its files and reloading its settings](docs/media/lmsdeck-en.gif)
 
-[Watch the MP4](https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1-demo-en.mp4) · [日本語のデモ](README.ja.md#操作デモ)
+[Watch the MP4](https://github.com/ecoopnet/lmsdeck/releases/download/v0.3.0/lmsdeck-0.3.0-demo-en.mp4) · [日本語のデモ](README.ja.md#操作デモ)
 
 ## Install
 
@@ -35,14 +35,14 @@ Choose one method. Check the version with `lmsdeck --version`. When downloading 
 | Windows, ARM64 or x64 | Extract the matching Windows ZIP and run `.\lmsdeck.exe --doctor` in PowerShell |
 | macOS and Linux with npm or Bun | Install the release tarball with either command below |
 
-The [v0.2.1 release](https://github.com/ecoopnet/lmsdeck/releases/tag/v0.2.1) includes standalone binaries. On macOS and Linux, extract the appropriate `.tar.gz` and put `lmsdeck` in a directory on your `PATH`. macOS binaries are not notarized. Windows packages are unsigned.
+The [v0.3.0 release](https://github.com/ecoopnet/lmsdeck/releases/tag/v0.3.0) includes standalone binaries. On macOS and Linux, extract the appropriate `.tar.gz` and put `lmsdeck` in a directory on your `PATH`. macOS binaries are not notarized. Windows packages are unsigned.
 
 ```sh
-npm install -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1.tgz
-bun add -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.2.1/lmsdeck-0.2.1.tgz
+npm install -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.3.0/lmsdeck-0.3.0.tgz
+bun add -g https://github.com/ecoopnet/lmsdeck/releases/download/v0.3.0/lmsdeck-0.3.0.tgz
 
 # Debian or Ubuntu, from the directory containing the downloaded file
-sudo apt install "./lmsdeck_0.2.1-1_$(dpkg --print-architecture).deb"
+sudo apt install "./lmsdeck_0.3.0-1_$(dpkg --print-architecture).deb"
 
 # Build from a checkout with stable Rust and a native C compiler
 cargo install --locked --path .
@@ -151,7 +151,7 @@ Check the hostname in the dashboard before making changes. Downloads, model oper
 
 ## Local and SSH shortcuts
 
-Press **?** in the dashboard for the keys available on your connection. Ctrl+Z and moving files to the Trash are Unix-only. API connection attribution requires `lsof` and OS permission. The Linux Trash action needs `gio`.
+Press **?** in the dashboard for the keys available on your connection. Ctrl+Z is Unix-only. Model removal and undo require a macOS or Linux host. API connection attribution requires `lsof` and OS permission. The Linux Trash action needs `gio`.
 
 | Keys | Action |
 |---|---|
@@ -162,17 +162,27 @@ Press **?** in the dashboard for the keys available on your connection. Ctrl+Z a
 | p, e | Edit context length and parallel requests, or preview a memory estimate. |
 | u, F | Unload normally, or type `force` to bypass the activity check. |
 | w | Inspect instance status, queue counts and visible API connections. |
-| i, n, U | Search and install, browse recent public GGUF repositories, or check for updates. |
-| d | Review the folders of an unloaded model and choose **Cancel** or **Move to Trash**. |
+| n | [Find models on Hugging Face](#find-models-on-hugging-face). |
+| i, U | Install by name or URL, or check for updates to the selected model. |
+| d | Review the selected model, unload if needed, then choose Trash or permanent deletion. |
+| z | Undo the most recent move to Trash in this session. |
 | D | Inspect model storage, system and home volumes. |
 | r, L, ?, q | Refresh, change language, show help or quit. |
 | Ctrl+Z | Suspend the dashboard in a job-control shell. Run `fg` to resume. |
 
-### Move a model to the Trash
+### Remove or restore a model
 
-Press **d** on an unloaded model in the local or SSH dashboard. **Cancel** is selected initially. Use **Tab** or **← →** to choose a button, then press **Enter**. You can also click a button in terminals that support mouse events. **Esc** closes the dialog. There is no word to type.
+With `--ssh`, the **model host** must run lmsdeck v0.3.0 or later to use these steps. HTTP API connections cannot remove local files.
 
-Read the full list of folders, including any matching hard-linked copies. On a small screen, select **Next page**, scroll or press **End** to reach the final page. The selection returns to **Cancel** when the page changes. lmsdeck checks the model index, folder contents and loaded instances again before moving anything. Extra files or another quantization in the same folder will block the move. Over SSH, the Trash belongs to the host. Press **r** to refresh the list after LM Studio rescans the folders.
+1. Select a model and press **d**. Check the quantization and the folder on the host. If the model is loaded, review the instance IDs and choose **Unload**. All listed instances must be idle with an empty queue. **w** shows activity. A later cancellation leaves these instances unloaded.
+2. Choose **Move to Trash** to keep a recovery option. **Delete…** opens a separate, irreversible **Delete permanently** confirmation. Both screens start on **Cancel**. Use **Tab** or **← →** and **Enter**, or click a button. **Esc** cancels. On short screens use **Next page**, scroll or press **End** to reach the actions.
+3. After a move, press **z** on the result screen or dashboard and confirm **Restore files**. If this operation unloaded the model, you can then choose **Reload** with the previous IDs, context lengths and parallel settings. Skipping or failing to reload leaves the restored files in place. The prompt cache cannot be recovered.
+
+![Choose between Cancel, Move to Trash and permanent deletion after reviewing the model folder and disk space](docs/media/remove-en.png)
+
+Only the selected model folder is affected. lmsdeck follows a Hub alias to a unique local index entry and checks the file list and identities. Other hard-linked folders stay intact. The space estimate excludes data still linked elsewhere and uses logical file sizes. Trash only frees space when emptied. Extra files, symlinks, other variants in the same directory and ambiguous or changed entries block removal. Press **r** after LM Studio rescans the model directory.
+
+Undo keeps a single receipt in memory until you exit or move another model to Trash. It requires read and write access to the host's home Trash on the same filesystem. lmsdeck verifies the original files and refuses to overwrite a new download. If the Trash is inaccessible or a receipt is no longer available, use the host's Trash. A failed Trash operation never switches to permanent deletion.
 
 ### Review a change
 
@@ -180,13 +190,46 @@ For a new local load, lmsdeck uses the saved context length if available. Otherw
 
 Estimates come from `lms load --estimate-only`. The total includes GPU memory. Current usage is also an estimate. On macOS, wired memory is system-wide. Estimated headroom assumes some inactive memory can be reclaimed. LM Studio's guardrails remain in effect. Disk sizes use decimal GB and memory estimates use GiB.
 
-Reloading clears the conversation cache. If the new load fails, lmsdeck tries to restore the previous instance. Avoid concurrent changes. A normal unload stops if the model is busy, has queued requests or has unknown status. **Force unload can interrupt other users.** It targets one instance and LM Studio can still refuse it. Connections shown by `--who` may be idle and cannot reliably identify who owns a queued request.
+### Concurrent changes and active requests
+
+A second lmsdeck cannot start a change while another one holds the lock. **Changes do not queue.** You can still inspect models and run estimates. An approval becomes stale if another lmsdeck starts a change while you are reviewing it, even if the model later looks the same. Wait for the other operation to finish, press **r** and review again.
+
+- The lock covers the same OS user on the same machine. Local CLI and loopback API connections share it. Other API URLs are grouped by host, across ports and paths. With **--ssh** the lock is on the machine running the remote binary. Different users, client machines, host aliases and older builds before v0.3.0 can act independently.
+- The lock covers loads, unloads, switches, reloads, local downloads, revision installs, file removal and undo. For API downloads it covers submission only. The server can keep working after the request returns. The lock file contains only a change counter. The OS releases the lock when the handle closes.
+- Before a normal unload, reload or switch, lmsdeck checks twice that the selected instance is idle and its queue is empty. Missing activity data blocks the operation. It also checks the selected model and configuration again. **F** bypasses the activity check and can interrupt other users. It still checks the instance and respects the lock.
+- Reloading clears the conversation cache. If the state changes after unloading, lmsdeck stops before the next load. If a load command fails, it attempts to restore the previous instance only if the expected remaining instances and original model still match. A failed verification never triggers a second unload.
+
+The LM Studio GUI, OpenCode and other clients do not take this lock. A new request can arrive between the last check and [LM Studio’s unload request](https://lmstudio.ai/docs/developer/rest/unload), or [automatically reload a model](https://lmstudio.ai/docs/developer/core/ttl-and-auto-evict). Pause new requests when an interruption would be costly. Use **w** to check activity and **r** to refresh. Connections in **--who** can be idle and cannot reliably identify the owner of a queued request.
+
+### Find models on Hugging Face
+
+Press **n** from the dashboard. The browser requests up to 100 public, ungated repositories from the [Hugging Face Hub](https://huggingface.co/docs/hub/en/api). It starts with the newest GGUF repositories from [lmstudio-community](https://huggingface.co/lmstudio-community). The date is the creation date of the repository. A new conversion can appear before a newly released base model.
+
+![Sample Hub results with separate model, publisher and date columns and a highlighted selection](docs/media/catalog-en.png)
+
+| Key | Action |
+|---|---|
+| **Tab** | Pick a source with ↑↓ and Enter. Browse GGUF from lmstudio-community, MLX from [mlx-community](https://huggingface.co/mlx-community), or either format across all publishers. |
+| **/** | Search the selected source. Enter submits the term. Submit an empty field to clear it. On the dashboard, / only filters the current LM Studio list. |
+| **s**, **r** | Toggle newest vs. most downloaded, or refresh both the host list and the Hub results. |
+| **m** | Hide or show ✓ matches. A match requires the same owner and repository in a model ID or folder. Renamed copies and short keys can be missed. No usage history is tracked. |
+| **↑↓**, **Enter** | Select a result and inspect its full link, publisher, creation date, download count and license when available. Use Page Up/Down or g/G to navigate. |
+| **i** | From details, continue to the host’s version selector or the [native v1 download](https://lmstudio.ai/docs/developer/rest/download) confirmation. Other connections are browse-only. |
+| **Esc**, **?** | Esc returns to the previous screen or cancels a pending request. ? shows the shortcuts. |
+
+The browser uses `curl` on the machine running lmsdeck (the host with `--ssh`). Requests include the filters and any submitted search term. The LM Studio token and the local inventory stay out of the request. You can browse before installing a single model. lmsdeck does not review uploads or guarantee compatibility. Verify the publisher, license, format and size before downloading.
 
 ### Downloads and updates
 
-The public feed is uncurated. Check the publisher, license, format and size before downloading. On the host, the installer opens `lms get --select`. Update checks send a repository name to Hugging Face after confirmation and use curl and OpenSSL to compare GGUF files, including numbered shards. A matching SHA-256 verifies file identity only. A different revision can be installed separately. Existing copies stay in place. Emptying the Trash is a separate step.
+Press **i** on the dashboard or in a catalog entry to choose a model variant with `lms get --select`. macOS and Linux hosts display recognized download progress in a single panel. Resizing the terminal, including over SSH, rearranges the percentage, transferred size, speed and time remaining. **Ctrl+C** requests cancellation. **Ctrl+Z** suspends the foreground interface and `fg` resumes it. Other prompts are still handled by `lms`. Windows and hosts without an available pseudo-terminal use the native picker with line wrapping disabled during the command.
+
+**U** shows progress for each file when fetching a separate revision. Native API downloads use the server's job status. Press **r** to refresh that view.
+
+Update checks send a repository name to Hugging Face after confirmation and use curl and OpenSSL to compare GGUF files, including numbered shards. A matching SHA-256 verifies file identity only. A different revision can be installed separately. Existing copies stay in place. Emptying the Trash is a separate step.
 
 ## Development
+
+Use Rust 1.89 or later. Run the terminal smoke tests one at a time. The concurrency test opens multiple terminals against a temporary CLI and a loopback HTTP server.
 
 ```sh
 cargo fmt --check
@@ -195,14 +238,16 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo build --release --locked
 LMSDECK_TEST_ALL_SIZES=1 cargo test --release --locked ui::
 python3 api_smoke.py
+python3 concurrency_smoke.py
+python3 download_smoke.py
 python3 portable_smoke.py
 python3 language_smoke.py
 python3 smoke.py
 python3 hub_smoke.py
 ```
 
-The commands above use a POSIX shell. The API smoke test also runs on Windows. macOS and Linux use OpenSSL for the private-CA test. No test needs a real model.
+The commands above use a POSIX shell. The API smoke test also runs on Windows. macOS and Linux use OpenSSL for the private-CA test. No test needs a real model. The `hub_smoke.py` runner also executes `removal_smoke.py` with a disposable model directory, a simulated SSH command and a test-only Trash helper.
 
-The build checks every catalog in `locales/` against English for missing or extra keys, blank messages and mismatched placeholders. Tests measure terminal cells and check that wrapped messages retain their text. CI renders all ten languages across local and API views at every width from 32 to 160 columns, at 10, 14, 15, 19, 20 and 24 rows. The terminal tests use temporary homes and simulated services.
+The build checks every catalog in `locales/` against English for missing or extra keys, blank messages and mismatched placeholders. Tests measure terminal cells and check that wrapped messages retain their text. CI renders all ten languages across local, API and Hub views at every width from 32 to 160 columns, at 10, 14, 15, 19, 20 and 24 rows. The terminal tests use temporary homes and simulated services.
 
 lmsdeck is an independent project under the MIT license. It includes no model weights, credentials or accounts.
