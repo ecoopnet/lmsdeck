@@ -38,7 +38,8 @@ fn open(size: (u16, u16)) -> io::Result<(File, File)> {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut ws,
+            // BSD declares a mutable pointer, Linux accepts a const pointer.
+            &raw mut ws,
         ))?;
         (File::from_raw_fd(master), File::from_raw_fd(slave))
     };
