@@ -1,5 +1,6 @@
 // Public metadata only. No background requests or access to stored credentials.
 use super::*;
+pub(crate) mod catalog;
 pub(crate) fn part(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 200
@@ -42,36 +43,6 @@ fn metadata(path: &str) -> Result<Value> {
         return Err(tr!(hub_error, clean(&String::from_utf8_lossy(&r.stderr))).into());
     }
     Ok(serde_json::from_slice(&r.stdout)?)
-}
-pub fn discover(t: &mut Screen) -> Result<()> {
-    ui::busy(t, "Hugging Face", tr!(fetching))?;
-    let data = metadata("?filter=gguf&sort=createdAt&direction=-1&limit=15")?;
-    let list: Vec<_> = data
-        .as_array()
-        .ok_or(tr!(bad_format))?
-        .iter()
-        .filter(|v| repo(field(v, "id")))
-        .collect();
-    if list.is_empty() {
-        return Err(tr!(no_public).into());
-    }
-    let mut lines = vec![tr!(recent_hint).to_string()];
-    for (i, m) in list.iter().enumerate() {
-        let date = field(m, "createdAt").get(..10).unwrap_or("—");
-        lines.push(format!("{:2}  {}  {}", i + 1, clean(date), field(m, "id")));
-    }
-    lines.push(tr!(pick_repo).into());
-    let n = ui::input(t, tr!(recent), &lines.join("\n"))?;
-    if n.is_empty() {
-        return Ok(());
-    }
-    let i = n
-        .parse::<usize>()
-        .map_err(|_| tr!(invalid_number))?
-        .checked_sub(1)
-        .ok_or(tr!(number_range))?;
-    let id = field(list.get(i).ok_or(tr!(number_range))?, "id");
-    ui::download(t, &format!("https://huggingface.co/{id}"))
 }
 fn hex(s: &str, n: usize) -> bool {
     s.len() == n && s.bytes().all(|b| b.is_ascii_hexdigit())
@@ -154,7 +125,14 @@ impl Bundle {
         &self.files[0].1.commit
     }
 }
-fn fetch(t: &mut Screen, local: &Path, source: &str, bundle: &Bundle) -> Result<()> {
+fn fetch(
+    t: &mut Screen,
+    local: &Path,
+    source: &str,
+    bundle: &Bundle,
+    ticket: guard::Ticket,
+) -> Result<()> {
+    let mut writer = ticket.acquire()?;
     let root = home()?.join("models").canonicalize()?;
     if local
         .ancestors()
@@ -167,6 +145,7 @@ fn fetch(t: &mut Screen, local: &Path, source: &str, bundle: &Bundle) -> Result<
     }
     let (owner, model) = source.split_once('/').ok_or(tr!(no_source))?;
     let owner_dir = root.join(owner);
+    writer.mark()?;
     if !owner_dir.exists() {
         fs::create_dir(&owner_dir)?
     }
@@ -200,7 +179,7 @@ fn fetch(t: &mut Screen, local: &Path, source: &str, bundle: &Bundle) -> Result<
             let mut c = curl();
             c.args([
                 "--location",
-                "--progress-bar",
+                "--silent",
                 "--max-filesize",
                 &rev.size.to_string(),
             ])
@@ -209,9 +188,7 @@ fn fetch(t: &mut Screen, local: &Path, source: &str, bundle: &Bundle) -> Result<
                 rev.commit
             ))
             .stdout(file);
-            if !ui::with_shell(t, || c.status())?.success() {
-                return Err(tr!(download_failed).into());
-            }
+            ui::transfer::file(t, c, &tmp, name, rev.size)?;
             ui::busy(
                 t,
                 tr!(verifying),
@@ -242,6 +219,7 @@ fn fetch(t: &mut Screen, local: &Path, source: &str, bundle: &Bundle) -> Result<
     }
     let _ = fs::remove_dir(&stage);
     result?;
+    drop(writer);
     ui::notice(
         t,
         tr!(added),
@@ -313,8 +291,9 @@ pub fn update(t: &mut Screen, m: &Value) -> Result<()> {
         name = name,
         n = n
     );
+    let ticket = guard::Scope::Local.prepare()?;
     if ui::confirm(t, &message)? {
-        fetch(t, &local, source, &bundle)?
+        fetch(t, &local, source, &bundle, ticket)?
     }
     Ok(())
 }

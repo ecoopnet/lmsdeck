@@ -9,6 +9,8 @@ cargo test --locked
 cargo clippy --locked --all-targets -- -D warnings
 cargo build --locked --release
 python3 api_smoke.py
+python3 concurrency_smoke.py
+python3 download_smoke.py
 python3 portable_smoke.py
 python3 language_smoke.py
 python3 smoke.py

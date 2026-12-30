@@ -75,6 +75,25 @@ impl Estimate {
             ambiguous,
         })
     }
+    // Restores have no interactive override for ambiguous selection or
+    // resource warnings. Apply the same policy to undo and switch rollback.
+    pub fn check_restore(&self) -> Result<()> {
+        if self.ambiguous {
+            return Err(tr!(selection).into());
+        }
+        if self.warning() {
+            return Err(if self.report.contains("fail to load") {
+                tr!(guard_warning)
+            } else if !self.success {
+                tr!(estimate_failed)
+            } else {
+                tr!(no_guard)
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     pub fn warning(&self) -> bool {
         !self.success
             || !self.report.contains("may be loaded")

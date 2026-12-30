@@ -11,6 +11,9 @@ impl Source {
     pub fn api(&self) -> bool {
         matches!(self, Self::Api(..))
     }
+    pub fn can_install(&self) -> bool {
+        matches!(self, Self::Local | Self::Api(api::Kind::Native, _))
+    }
     pub fn unknown(&self) -> bool {
         matches!(
             self,
@@ -192,12 +195,20 @@ pub fn query(args: &[&str]) -> Result<Vec<Value>> {
         })
         .collect())
 }
+pub fn installed() -> Result<Vec<Value>> {
+    query(&["ls", "--llm"]).or_else(|_| query(&["ls"]))
+}
+
 pub fn loaded() -> Result<Vec<Value>> {
     let rows = query(&["ps"])?;
-    if rows
-        .iter()
-        .any(|x| field(x, "modelKey").is_empty() || field(x, "identifier").is_empty())
-    {
+    let mut seen = std::collections::HashSet::new();
+    if rows.iter().any(|x| {
+        let id = field(x, "identifier");
+        field(x, "modelKey").is_empty()
+            || id.trim().is_empty()
+            || id != clean(id)
+            || !seen.insert(id)
+    }) {
         return Err(tr!(no_status).into());
     }
     Ok(rows)

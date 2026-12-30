@@ -1,7 +1,8 @@
 [package]
 name = "lmsdeck"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
+rust-version = "1.89"
 description = "Manage LM Studio models in a terminal, locally, over SSH or via HTTP"
 repository = "https://github.com/ecoopnet/lmsdeck"
 license = "MIT"
